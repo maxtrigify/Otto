@@ -87,10 +87,13 @@ struct ChatWorkspaceView: View {
 
   @State private var showingProjectContext = false
   @State private var showingCreateProject = false
+  @State private var showingCostTableEditor = false
   @State private var projectCreationChannelID: UUID?
   @State private var newSessionProjectID: UUID?
   @State private var initializedSessionProject = false
   @State private var projectContextError: String?
+  /// Installed coding tools a project can hand implementation work to, loaded with that control.
+  @State private var installedCodingProviders: [AgentProvider] = []
 
   private var selectedProfileID: UUID? {
     get { navigation.selectedProfileID }
@@ -498,6 +501,16 @@ struct ChatWorkspaceView: View {
           showingSessionCreator = true
         }
       }
+    }
+    .sheet(isPresented: $showingCostTableEditor) {
+      RoutingCostTableEditor(
+        table: services.routingCostTableForEditing(),
+        save: {
+          try services.saveRoutingCostTable($0, title: SessionLaunchProviderCatalog.title(for:))
+        },
+        openFile: {
+          NSWorkspace.shared.open(try services.prepareRoutingCostTableFile())
+        })
     }
     .sheet(isPresented: $showingHire) {
       HireBotSheet(services: services, hired: selectHiredBot)
@@ -1704,6 +1717,105 @@ struct ChatWorkspaceView: View {
     }
   }
 
+  /// Where a project's sessions hand implementation work and small jobs: off by default,
+  /// automatic, or a chosen installed tool with an optional model. Sessions keep doing all the
+  /// work themselves unless the user turns these on.
+  @ViewBuilder private func codingProviderControls(projectID: UUID) -> some View {
+    let project = services.conversationProjects.projects.first { $0.id == projectID }
+    handoffPicker(
+      "Hand coding to", current: project?.codingHandoff,
+      save: { try services.conversationProjects.setCodingHandoff(projectID: projectID, $0) },
+      caption: { current in
+        current?.provider == nil && current != nil
+          ? "Sessions plan and review here, and hand implementation to your local model if one is set up, otherwise to the best installed tool."
+          : "Sessions plan and review here, and hand implementation to this tool. If it is not installed, the best installed tool stands in."
+      })
+    handoffPicker(
+      "Small jobs to", current: project?.smallJobsHandoff,
+      save: { try services.conversationProjects.setSmallJobsHandoff(projectID: projectID, $0) },
+      caption: { current in
+        current?.provider == nil && current != nil
+          ? "Summaries, quick lookups and small repetitive tasks go to the best value in the cost table: price weighs more than for coding, and free models come first when they are able enough."
+          : "Summaries, quick lookups and small repetitive tasks go to this tool. Pick the session's own tool with a cheaper model to stay in one tool."
+      }
+    )
+    .task {
+      installedCodingProviders =
+        ((try? await services.providerAvailability()) ?? []).filter(\.installed).map(\.provider)
+    }
+    Button("Edit cost table…") {
+      showingProjectContext = false
+      showingCostTableEditor = true
+    }
+    Text(
+      "Automatic weighs each tool's cost (0 free to 4 premium) and ability (1 to 5). The values are starting estimates; edit them to match your plans and keys."
+    )
+    .font(.caption).foregroundStyle(.secondary)
+  }
+
+  @ViewBuilder private func handoffPicker(
+    _ title: String, current: CodingHandoffSetting?,
+    save persist: @escaping (CodingHandoffSetting?) throws -> Void,
+    caption: (CodingHandoffSetting?) -> String
+  ) -> some View {
+    let save: (CodingHandoffSetting?) -> Void = { setting in
+      do {
+        try persist(setting)
+      } catch {
+        projectContextError = error.localizedDescription
+      }
+    }
+    Picker(
+      title,
+      selection: Binding<CodingHandoffSetting?>(
+        get: { current.map { CodingHandoffSetting(provider: $0.provider) } },
+        set: { next in
+          // A model belongs to its tool, so it survives only while the tool stays the same.
+          let keepsModel =
+            next != nil && next?.provider != nil && next?.provider == current?.provider
+          save(
+            next.map {
+              CodingHandoffSetting(provider: $0.provider, model: keepsModel ? current?.model : nil)
+            })
+        })
+    ) {
+      Text("Keep in session").tag(CodingHandoffSetting?.none)
+      Text("Automatic").tag(Optional(CodingHandoffSetting.automatic))
+      ForEach(
+        SessionLaunchProviderCatalog.providers.filter {
+          $0 != .kimi && (installedCodingProviders.contains($0) || $0 == current?.provider)
+        }, id: \.self
+      ) { provider in
+        Text(SessionLaunchProviderCatalog.title(for: provider))
+          .tag(Optional(CodingHandoffSetting(provider: provider)))
+      }
+    }
+    if let current, let provider = current.provider {
+      let models = AgentModelCatalog.options(for: provider)
+      let setModel: (String?) -> Void = { model in
+        let trimmed = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        save(
+          CodingHandoffSetting(provider: provider, model: trimmed?.isEmpty == false ? trimmed : nil)
+        )
+      }
+      if models.isEmpty {
+        TextField(
+          "Model", text: Binding(get: { current.model ?? "" }, set: { setModel($0) }),
+          prompt: Text("Tool default"))
+      } else {
+        Picker(
+          "Model", selection: Binding<String?>(get: { current.model }, set: { setModel($0) })
+        ) {
+          Text("Tool default").tag(String?.none)
+          ForEach(models, id: \.id) { model in
+            Text(model.displayName).tag(Optional(model.id))
+          }
+        }
+      }
+    }
+    Text(caption(current)).font(.caption).foregroundStyle(.secondary)
+  }
+
   /// What a project does when an agent's account hits its usage limit. Switching needs an
   /// explicit fallback account so project work never moves accounts by surprise.
   @ViewBuilder private func usageLimitPolicyControls(projectID: UUID) -> some View {
@@ -1806,6 +1918,10 @@ struct ChatWorkspaceView: View {
             Text("Agents in \(context.name) run on this account unless one is chosen per agent.")
               .font(.caption).foregroundStyle(.secondary)
             usageLimitPolicyControls(projectID: projectID)
+          }
+          // The hand-off needs no provider accounts, so it shows for every project.
+          if let projectID = context.projectID {
+            codingProviderControls(projectID: projectID)
           }
           Button {
             projectCreationChannelID = channelID
