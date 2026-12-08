@@ -68,6 +68,32 @@ public struct OrchestrationReviewInput: Codable, Sendable {
   public var simplicityFinding: String
   public var evidence: [String]
   public var correctionAssignmentIDs: [UUID]
+
+  public init(
+    round: Int, verdict: OrchestrationReviewVerdict, findings: [String],
+    simplicityFinding: String, evidence: [String] = [], correctionAssignmentIDs: [UUID] = []
+  ) {
+    self.round = round
+    self.verdict = verdict
+    self.findings = findings
+    self.simplicityFinding = simplicityFinding
+    self.evidence = evidence
+    self.correctionAssignmentIDs = correctionAssignmentIDs
+  }
+
+  /// The schema leaves `evidence` and `correctionAssignmentIDs` optional, so a passing review
+  /// can omit them.
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      round: try container.decode(Int.self, forKey: .round),
+      verdict: try container.decode(OrchestrationReviewVerdict.self, forKey: .verdict),
+      findings: try container.decode([String].self, forKey: .findings),
+      simplicityFinding: try container.decode(String.self, forKey: .simplicityFinding),
+      evidence: try container.decodeIfPresent([String].self, forKey: .evidence) ?? [],
+      correctionAssignmentIDs: try container.decodeIfPresent(
+        [UUID].self, forKey: .correctionAssignmentIDs) ?? [])
+  }
 }
 
 public struct OrchestrationReadTool: OttoTool {
@@ -88,11 +114,15 @@ public struct OrchestrationReadTool: OttoTool {
   }
 }
 
+/// Places assignments that name no provider onto tools, for example by cost, ability and load.
+public typealias OrchestrationWorkerPlanner =
+  @Sendable (ToolContext, [OrchestrationAssignment]) async -> [OrchestrationAssignment]
+
 public struct OrchestrationCreateTool: OttoTool {
   public static let definition = ToolDefinition(
     name: "orchestration.create",
     description:
-      "Creates one bounded orchestration contract with explicit acceptance criteria. Version one routes workers and the reviewer only to Claude Code or Codex; each assignment may choose its provider, model, and internal execution strategy.",
+      "Creates one bounded orchestration contract with explicit acceptance criteria. Workers can be any installed coding agent except Shell and Kimi; the reviewer must be Claude Code or Codex. Each assignment may choose its provider, model, and internal execution strategy; leave provider empty and Otto places it on the best-value installed tool, balancing the current load.",
     inputSchema: .objectSchema(
       properties: [
         "objective": .stringSchema(),
@@ -103,7 +133,10 @@ public struct OrchestrationCreateTool: OttoTool {
               "title": .stringSchema(description: "Bounded worker task"),
               "expectedOutput": .stringSchema(
                 description: "Concrete result the worker must return"),
-              "provider": .stringSchema(description: "Optional Claude Code or Codex provider"),
+              "provider": .stringSchema(
+                description:
+                  "Optional worker provider: Claude Code, Codex, OpenAI API, Cursor, Grok, Hermes, OpenCode, Pi, or Antigravity"
+              ),
               "model": .stringSchema(description: "Optional provider model identifier"),
               "executionStrategy": .stringSchema(
                 description:
@@ -111,7 +144,8 @@ public struct OrchestrationCreateTool: OttoTool {
               ),
             ],
             required: ["title", "expectedOutput"])),
-        "reviewerProvider": .stringSchema(), "maximumRounds": .numberSchema(),
+        "reviewerProvider": .stringSchema(description: "Claude Code or Codex"),
+        "maximumRounds": .numberSchema(),
         "permissionGrant": .stringSchema(), "maximumWorkers": .numberSchema(),
         "billingMode": .stringSchema(), "maximumEstimatedCost": .numberSchema(),
       ],
@@ -125,26 +159,49 @@ public struct OrchestrationCreateTool: OttoTool {
   )
   private let store: OrchestrationRunStore
   private let projectContext: (@Sendable (ToolContext) async -> ConversationProjectContext?)?
+  private let planner: OrchestrationWorkerPlanner?
   public init(
     store: OrchestrationRunStore,
-    projectContext: (@Sendable (ToolContext) async -> ConversationProjectContext?)? = nil
+    projectContext: (@Sendable (ToolContext) async -> ConversationProjectContext?)? = nil,
+    planner: OrchestrationWorkerPlanner? = nil
   ) {
     self.store = store
     self.projectContext = projectContext
+    self.planner = planner
   }
+  /// Reviewers judge the integrated result, so they stay on the two providers whose sessions
+  /// Otto can harvest and review against.
+  static let reviewerProviders: Set<AgentProvider> = [.claudeCode, .codex]
+
+  /// Why `provider` cannot take an assignment, or nil when it can. Any coding agent can do the
+  /// implementation work, so planning and review can stay on one provider while other installed
+  /// tools carry the coding.
+  static func workerRejection(_ provider: AgentProvider) -> String? {
+    switch provider {
+    case .shell:
+      "A terminal cannot take an orchestration assignment; choose a coding agent"
+    case .kimi:
+      // Kimi has no session id in print mode and continues the folder's latest session, so two
+      // Kimi workers in one folder would share a conversation (docs/PROVIDER_ADAPTERS.md).
+      "Kimi cannot take orchestration assignments yet: parallel Kimi workers would share a session"
+    default:
+      nil
+    }
+  }
+
   public func call(_ input: OrchestrationCreateInput, context: ToolContext) async throws
     -> OrchestrationRun
   {
-    let v1Providers: Set<AgentProvider> = [.claudeCode, .codex]
-    guard v1Providers.contains(input.reviewerProvider) else {
+    // Assignments that leave the provider empty are placed on installed tools first.
+    let assignments = await planner?(context, input.assignments) ?? input.assignments
+    guard Self.reviewerProviders.contains(input.reviewerProvider) else {
       throw ToolRegistryError.invalidInput(
-        "Otto orchestration v1 supports Claude Code and Codex reviewers")
+        "Otto orchestration supports Claude Code and Codex reviewers")
     }
-    for assignment in input.assignments {
+    for assignment in assignments {
       guard let provider = assignment.provider else { continue }
-      guard v1Providers.contains(provider) else {
-        throw ToolRegistryError.invalidInput(
-          "Otto orchestration v1 supports Claude Code and Codex workers")
+      if let reason = Self.workerRejection(provider) {
+        throw ToolRegistryError.invalidInput(reason)
       }
       let strategy = assignment.executionStrategy ?? .direct
       guard strategy.isSupported(by: provider) else {
@@ -157,7 +214,7 @@ public struct OrchestrationCreateTool: OttoTool {
         objective: input.objective,
         projectContext: await projectContext?(context),
         acceptanceCriteria: input.acceptanceCriteria,
-        assignments: input.assignments,
+        assignments: assignments,
         reviewer: .simplicityAware(provider: input.reviewerProvider),
         maximumRounds: input.maximumRounds,
         deadline: input.deadline,

@@ -315,6 +315,8 @@ public final class ApplicationServices: ObservableObject {
   public let providerAccounts: ProviderAccountStore
   /// Runs stopped by an account usage limit, awaiting a choice or a scheduled reset.
   public let usageLimits = ProviderUsageLimitCenter()
+  /// Installed providers for coding hand-offs, cached so turns do not re-run detection.
+  let providerInstallations = ProviderInstallationCache()
   public let botContext: BotChannelContextStore
   public let botActivity: BotActivityStore
   public let externalEffects: ExternalEffectStore
@@ -686,6 +688,10 @@ public final class ApplicationServices: ObservableObject {
           guard let node = context.sourceNodeID else { return nil }
           return await self?.resolvedProjectContext(nodeID: node)
         },
+        orchestrationPlanner: { [weak self] context, assignments in
+          await self?.balanceAssignments(assignments, requestedBy: context.sourceNodeID)
+            ?? assignments
+        },
         projectDocumentPath: { [weak self] path, context, creating in
           guard let self else { throw ToolRegistryError.invalidInput("Otto unavailable") }
           return try await self.scopedDocumentPath(path, context: context, creating: creating)
@@ -871,7 +877,7 @@ public final class ApplicationServices: ObservableObject {
       projectDefaultAccountID: projectDefault)
   }
 
-  private func installMemoryBootstrapProvider() async {
+  func installMemoryBootstrapProvider() async {
     let builder = AgentMemoryBootstrapBuilder(
       project: (workspacePath as NSString).lastPathComponent,
       brainPath: (workspacePath as NSString).appendingPathComponent(".otto/brain"),
@@ -901,11 +907,12 @@ public final class ApplicationServices: ObservableObject {
           nodeID: nodeID, channelID: channel, context: incoming)
       }
       let memory = await self.taskMemoryContext(nodeID: nodeID, query: query)
-      guard let supervisor, let runtime = try? await supervisor.snapshot(agentID: nodeID) else {
-        return memory
-      }
+      // A chat restored after a restart has no runtime yet. It still gets its project's
+      // hand-off, account and work context; only the conversation summary needs the runtime.
+      let runtime = try? await supervisor?.snapshot(agentID: nodeID)
       let conversation = await MainActor.run { () -> String? in
         guard
+          let runtime,
           let channel = channels.channels.first(where: {
             $0.nodeID == nodeID && !$0.archived && $0.kind == .botChannel
           })
@@ -927,8 +934,9 @@ public final class ApplicationServices: ObservableObject {
       let handover = await self.takeAccountHandover(nodeID: nodeID)
       let work = await self.workBindingContext(nodeID: nodeID)
       let nextTurn = await self.takeNextTurnContext(nodeID: nodeID)
-      return [handover, work, nextTurn, memory, conversation].compactMap { $0 }
-        .joined(separator: "\n\n")
+      let coding = await self.codingHandoffContext(nodeID: nodeID)
+      let parts = [handover, work, coding, nextTurn, memory, conversation].compactMap { $0 }
+      return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
     await supervisor.setMemoryBootstrapProvider { [weak self] nodeID, permissionMode in
       let builder = await self?.projectBootstrapBuilder(nodeID: nodeID) ?? builder
