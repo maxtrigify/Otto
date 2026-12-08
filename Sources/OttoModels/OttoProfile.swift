@@ -9,6 +9,9 @@ public struct OttoProfile: Codable, Equatable, Sendable, Identifiable {
   public var symbol: String
   public var workspacePath: String
   public var themeID: String?
+  /// Optional 2-5 line brief shared with every bot and session in this space (e.g. goals,
+  /// stack, schedule, tone, or units).
+  public var spaceContext: String?
   /// Off by default. When on, agents in this profile may read other profiles' memory through
   /// `profile.search`. Agents can only ask for it; the user turns it on.
   public var crossProfileAccess: Bool
@@ -19,21 +22,23 @@ public struct OttoProfile: Codable, Equatable, Sendable, Identifiable {
 
   public init(
     id: UUID = UUID(), name: String, symbol: String = "square.stack", workspacePath: String,
-    themeID: String? = nil, crossProfileAccess: Bool = false, isOriginal: Bool = false,
-    createdAt: Date = .now
+    themeID: String? = nil, spaceContext: String? = nil, crossProfileAccess: Bool = false,
+    isOriginal: Bool = false, createdAt: Date = .now
   ) {
     self.id = id
     self.name = name
     self.symbol = symbol
     self.workspacePath = workspacePath
     self.themeID = themeID
+    self.spaceContext = spaceContext
     self.crossProfileAccess = crossProfileAccess
     self.isOriginal = isOriginal
     self.createdAt = createdAt
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, name, symbol, workspacePath, themeID, crossProfileAccess, isOriginal, createdAt
+    case id, name, symbol, workspacePath, themeID, spaceContext, crossProfileAccess, isOriginal,
+      createdAt
   }
 
   public init(from decoder: Decoder) throws {
@@ -43,6 +48,7 @@ public struct OttoProfile: Codable, Equatable, Sendable, Identifiable {
     symbol = try values.decodeIfPresent(String.self, forKey: .symbol) ?? "square.stack"
     workspacePath = try values.decode(String.self, forKey: .workspacePath)
     themeID = try values.decodeIfPresent(String.self, forKey: .themeID)
+    spaceContext = try values.decodeIfPresent(String.self, forKey: .spaceContext)
     crossProfileAccess = try values.decodeIfPresent(Bool.self, forKey: .crossProfileAccess) ?? false
     isOriginal = try values.decodeIfPresent(Bool.self, forKey: .isOriginal) ?? false
     createdAt = try values.decodeIfPresent(Date.self, forKey: .createdAt) ?? .now

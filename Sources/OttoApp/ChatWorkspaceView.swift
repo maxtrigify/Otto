@@ -79,6 +79,7 @@ struct ChatWorkspaceView: View {
   @Environment(\.ottoWindowIsActive) private var notificationWindowIsActive
   @State private var notificationVisibilityID = UUID()
   @Binding var navigation: ChatSurfaceNavigationState
+  var openHome: () -> Void = {}
   let launchAgent: () -> Void
   /// Starts a session for a provider, in the given folder when it is not nil.
   var quickLaunchAgent: (AgentProvider, String?) async throws -> UUID = { _, _ in
@@ -159,6 +160,7 @@ struct ChatWorkspaceView: View {
   @State private var ceoTabProfileID: UUID?
   @State private var ceoTicketSelection: UUID?
   @State private var showingHire = false
+  @State private var showingNewAgentCanvas = false
   @State private var showingTeam = false
   /// Not private so snapshot tests can open the New session menu.
   @State var showingSessionCreator = false
@@ -166,13 +168,9 @@ struct ChatWorkspaceView: View {
   @State private var sessionLaunchError: String?
   /// A New session request for Otto's harness that is waiting on an API key or local server.
   @State private var harnessKeySetup: HarnessKeySetupRequest?
-  @State private var hoveredSessionID: UUID?
   @State private var renamingSessionID: UUID?
   @State private var sessionNameDraft = ""
   @State private var panelRoutineID: UUID?
-  @State private var teamDraft = ""
-  @State private var teamMentions: [TeamMention] = []
-  @State private var teamMentionSelection = 0
   @State private var teamError: String?
   @State private var teamNotice: String?
   @State private var pendingDeletion: DeletionTarget?
@@ -180,12 +178,18 @@ struct ChatWorkspaceView: View {
   @State private var editingBot: AgentProfile?
   @State private var editingTeam: BotChannel?
   @State private var sidebarQuery = ""
+  @State private var sidebarFilter: SidebarConversationFilter = .all
+  @State private var showingNewFolderAlert = false
+  @State private var newFolderDraft = ""
+  @State private var renamingFolder: SidebarSection?
+  @State private var renameFolderDraft = ""
+  @State private var dropTargetedSectionID: UUID?
+  @State private var dropTargetedUnfiled = false
+  @State private var showingInlineHire = false
   @State private var collapsedGroups: Set<SidebarGroup> = []
-  @State private var hoveredSidebarGroup: SidebarGroup?
   @Environment(\.ottoMotion) private var motion
   @Namespace private var workTabSelection
   @FocusState private var sidebarSearchFocused: Bool
-  @FocusState private var teamComposerFocused: Bool
   /// Identity glyph size for bot, team, and session rows in the rail. Shared so the leading
   /// lane lines up across the three row kinds; the row height follows it.
   private static let sidebarAvatarSize: CGFloat = 24
@@ -310,15 +314,22 @@ struct ChatWorkspaceView: View {
 
   private var sessionAgents: [OttoNode] {
     let sideChatIDs = Set(sideChatAgentIDs.values)
+    let boundHelpers = boundHelperIDs
+    let currentRoster = roster
+    let hiredNodes = Set(currentRoster.compactMap(\.nodeID))
+    let hiredProfiles = Set(currentRoster.map(\.profile.id))
+    let routineNodes = Set(services.routines.recentRuns(limit: 500).compactMap(\.agentNodeID))
     // Sessions are not tied to a canvas the user can see: list them from every canvas.
     let nodes = store.snapshot.canvases.flatMap(\.nodes)
     return nodes.filter { node in
       if !node.isStandaloneAgent { return false }
       if sideChatIDs.contains(node.id) { return false }
       // Helpers bound to a document or dashboard live beside it, not in this list.
-      if boundHelperIDs.contains(node.id) { return false }
-      if hiredNodeIDs.contains(node.id) { return false }
-      if let profileID = node.agentDefinition?.profileID, hiredProfileIDs.contains(profileID) {
+      if boundHelpers.contains(node.id) { return false }
+      // Automated routine runs belong under Automations, not cluttering the chat sidebar.
+      if routineNodes.contains(node.id) { return false }
+      if hiredNodes.contains(node.id) { return false }
+      if let profileID = node.agentDefinition?.profileID, hiredProfiles.contains(profileID) {
         return false
       }
       return true
@@ -392,6 +403,34 @@ struct ChatWorkspaceView: View {
     VStack(spacing: 0) {
       windowChrome
       HStack(spacing: 0) {
+        WorkspaceIconRail(
+          services: services,
+          isHome: false,
+          destination: destination,
+          activityCount: ActivityNeedsYou(
+            services: services, activity: services.botActivity, reviews: services.homeReviews
+          ).count,
+          ticketCount: services.tickets.open.count,
+          selectHome: openHome,
+          select: { target in
+            destination = target
+            showingInlineHire = false
+            withAnimation(motion.enter(.fast)) {
+              showingSidebar = (target == .conversation)
+            }
+          },
+          currentThemeID: store.activeCanvas.themeID,
+          selectTheme: { themeID in
+            store.dispatch(.setTheme(themeID))
+            if let registry = services.profiles, var current = services.currentProfile {
+              current.themeID = themeID
+              try? registry.update(current)
+            }
+          },
+          openSettings: { openSettings() },
+          sendFeedback: { NotificationCenter.default.post(name: .ottoSendFeedback, object: nil) },
+          openDiscord: { OttoCommunityLinks.openDiscord() }
+        )
         if showingSidebar {
           sidebar
             .frame(width: 248)
@@ -456,6 +495,9 @@ struct ChatWorkspaceView: View {
       applyAgentBrowserOpenRequest(request)
     }
     .onChange(of: store.activeCanvas.id) { _, _ in repairSelection() }
+    .onChange(of: navigation) { _, _ in
+      if showingNewAgentCanvas { showingNewAgentCanvas = false }
+    }
     .onChange(of: canvasSelections) { previous, current in
       guard
         let target = changedChatFocusedAgentTarget(
@@ -500,8 +542,10 @@ struct ChatWorkspaceView: View {
       }
     }
     .sheet(isPresented: $showingHire) {
-      HireBotSheet(services: services, hired: selectHiredBot)
-        .environment(\.ottoPalette, palette)
+      HireBotSheet(services: services) { profile in
+        selectHiredBot(profile, sendWelcomeKickoff: true)
+      }
+      .environment(\.ottoPalette, palette)
     }
     .sheet(isPresented: $showingTeam) {
       CreateTeamSheet(services: services) { channel in
@@ -571,13 +615,42 @@ struct ChatWorkspaceView: View {
       )
     }
     .modifier(ClearChatConfirmation(target: $pendingClear, services: services))
+    .alert("New folder", isPresented: $showingNewFolderAlert) {
+      TextField("Folder name (e.g. Launch, Research)", text: $newFolderDraft)
+      Button("Create") {
+        let name = newFolderDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        newFolderDraft = ""
+        guard !name.isEmpty else { return }
+        _ = try? services.sidebarSections.createSection(name: name)
+      }
+      Button("Cancel", role: .cancel) { newFolderDraft = "" }
+    } message: {
+      Text("Group bots and teams into a collapsible sidebar folder.")
+    }
+    .alert(
+      "Rename folder",
+      isPresented: Binding(
+        get: { renamingFolder != nil },
+        set: { if !$0 { renamingFolder = nil } }
+      )
+    ) {
+      TextField("Folder name", text: $renameFolderDraft)
+      Button("Save") {
+        if let folder = renamingFolder {
+          try? services.sidebarSections.renameSection(id: folder.id, name: renameFolderDraft)
+        }
+        renamingFolder = nil
+      }
+      Button("Cancel", role: .cancel) { renamingFolder = nil }
+    }
   }
 
   private var launchPoint: WorldPoint {
     WorldPoint(x: store.activeCanvas.viewport.centerX, y: store.activeCanvas.viewport.centerY)
   }
 
-  private func selectHiredBot(_ profile: AgentProfile) {
+  private func selectHiredBot(_ profile: AgentProfile, sendWelcomeKickoff: Bool = false) {
+    showingInlineHire = false
     navigation = chatNavigationSelectingHiredBot(
       navigation, profileID: profile.id, nodeID: nil)
     Task {
@@ -586,6 +659,13 @@ struct ChatWorkspaceView: View {
         navigation = chatNavigationSelectingHiredBot(
           navigation, profileID: profile.id, nodeID: nodeID)
         store.dispatch(.focusNode(nodeID))
+        if sendWelcomeKickoff {
+          try? await services.sendPrompt(
+            agentID: nodeID,
+            prompt: BotWelcomeKickoff.visiblePrompt(for: profile),
+            hiddenContext: BotWelcomeKickoff.hiddenInstructions(for: profile)
+          )
+        }
       } catch {
         sideChatError = error.localizedDescription
       }
@@ -593,22 +673,58 @@ struct ChatWorkspaceView: View {
   }
 
   private var sidebar: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      // The profile switch lives in the header.
-      VStack(spacing: 2) {
-        sidebarSearchRow
-          .padding(.bottom, 6)
-        sidebarActionRow(title: "New", symbol: "plus") {
-          showingSessionCreator.toggle()
+    let sections = services.sidebarSections.sections
+    let allFilteredTeams = visibleFilteredTeams
+    let allFilteredBots = visibleFilteredRoster
+    let pinnedCEO = allFilteredBots.first(where: { services.isCEO($0.profile.id) })
+    let nonCEOBots = allFilteredBots.filter { !services.isCEO($0.profile.id) }
+    let unassignedTeams = allFilteredTeams.filter {
+      services.sidebarSections.sectionID(forTeam: $0.id) == nil
+    }
+    let unassignedBots = nonCEOBots.filter {
+      services.sidebarSections.sectionID(forBot: $0.profile.id) == nil
+    }
+    let attentionTotal = roster.filter(\.needsYou).count
+
+    return VStack(alignment: .leading, spacing: 0) {
+      VStack(spacing: 6) {
+        HStack(spacing: 6) {
+          sidebarSearchRow
+          sidebarPlusMenu
         }
-        .help("Start a session, hire a bot, or create a team")
-        sidebarPlaces
+
+        HStack(spacing: 4) {
+          sidebarFilterPill("All", active: sidebarFilter == .all, count: nil) {
+            sidebarFilter = .all
+          }
+          sidebarFilterPill(
+            "Needs you", active: sidebarFilter == .attention,
+            count: attentionTotal > 0 ? attentionTotal : nil
+          ) {
+            sidebarFilter = .attention
+          }
+          Spacer(minLength: 0)
+          Button {
+            newFolderDraft = ""
+            showingNewFolderAlert = true
+          } label: {
+            Image(systemName: "folder.badge.plus")
+              .font(.system(size: 11, weight: .medium))
+              .foregroundStyle(palette.muted)
+              .frame(width: 24, height: 22)
+              .contentShape(Rectangle())
+          }
+          .buttonStyle(.ottoChrome(cornerRadius: 5))
+          .help("New agent folder")
+          .accessibilityLabel("New agent folder")
+        }
       }
       .padding(.horizontal, 10)
       .padding(.top, 8)
+      .padding(.bottom, 4)
 
       ScrollView {
-        // One highlight for the whole rail: it glides between teams, bots, and sessions
+        // One highlight for the whole rail: it glides between folders, teams, bots, and sessions
         // instead of blinking off at every group header.
         OttoFluidHover(
           axis: .vertical,
@@ -619,66 +735,116 @@ struct ChatWorkspaceView: View {
           selected: sidebarSelectedRowID
         ) {
           LazyVStack(alignment: .leading, spacing: 1) {
-            if !filteredTeams.isEmpty {
-              sidebarGroupHeader(.teams, title: "teams") {
-                Button {
-                  showingTeam = true
-                } label: {
-                  sidebarAddGlyph(.teams)
-                }
-                .buttonStyle(.ottoChrome(cornerRadius: 5))
-                .help("Create a team")
-                .accessibilityLabel("Create a team")
+            if let pinnedCEO {
+              botRow(pinnedCEO, draggable: false)
+                .padding(.bottom, 4)
+            }
+
+            ForEach(sections) { section in
+              let sectionTeams = allFilteredTeams.filter {
+                services.sidebarSections.sectionID(forTeam: $0.id) == section.id
               }
+              let sectionBots = nonCEOBots.filter {
+                services.sidebarSections.sectionID(forBot: $0.profile.id) == section.id
+              }
+              let totalInSection = sectionTeams.count + sectionBots.count
+              if sidebarQueryText.isEmpty || totalInSection > 0 {
+                VStack(alignment: .leading, spacing: 1) {
+                  SidebarCategoryHeaderView(
+                    section: section,
+                    itemCount: totalInSection,
+                    attentionCount: sectionBots.filter(\.needsYou).count,
+                    isDropTargeted: dropTargetedSectionID == section.id,
+                    onToggle: { services.sidebarSections.toggleCollapsed(id: section.id) },
+                    onRename: {
+                      renameFolderDraft = section.name
+                      renamingFolder = section
+                    },
+                    onDelete: { try? services.sidebarSections.deleteSection(id: section.id) }
+                  )
+                  if !section.isCollapsed || !sidebarQueryText.isEmpty {
+                    ForEach(sectionTeams) { team in
+                      teamRow(team)
+                        .transition(.ottoUnfold(reduceMotion: motion.reduceMotion))
+                    }
+                    ForEach(sectionBots) { entry in
+                      botRow(entry)
+                        .transition(.ottoUnfold(reduceMotion: motion.reduceMotion))
+                    }
+                  }
+                }
+                .dropDestination(for: String.self) { items, _ in
+                  handleSidebarDrop(items, toSection: section.id)
+                } isTargeted: { targeted in
+                  if targeted {
+                    dropTargetedSectionID = section.id
+                  } else if dropTargetedSectionID == section.id {
+                    dropTargetedSectionID = nil
+                  }
+                }
+              }
+            }
+
+            if !unassignedTeams.isEmpty {
+              sidebarGroupHeader(
+                .teams, title: "teams", addHelp: "Create a team",
+                addAction: { showingTeam = true }
+              )
               if !collapsedGroups.contains(.teams) {
-                ForEach(filteredTeams) { team in
+                ForEach(unassignedTeams) { team in
                   teamRow(team)
                     .transition(.ottoUnfold(reduceMotion: motion.reduceMotion))
                 }
               }
             }
 
-            sidebarGroupHeader(.bots, title: "bots") {
-              Button {
-                showingHire = true
-              } label: {
-                sidebarAddGlyph(.bots)
-              }
-              .buttonStyle(.ottoChrome(cornerRadius: 5))
-              .help("Hire a bot")
-              .accessibilityLabel("Hire a bot")
-            }
-            if !collapsedGroups.contains(.bots) {
-              if filteredRoster.isEmpty {
-                if sidebarQueryText.isEmpty && teams.isEmpty {
-                  sidebarEmpty(
-                    title: "No bots yet",
-                    detail: "Hire a durable teammate. Its chat stays pinned here."
-                  ) {
-                    Button("Hire a bot") { showingHire = true }
+            if !unassignedBots.isEmpty || (sections.isEmpty && pinnedCEO == nil) {
+              VStack(alignment: .leading, spacing: 1) {
+                sidebarGroupHeader(
+                  .bots, title: sections.isEmpty ? "bots" : "unfiled", addHelp: "New agent",
+                  addAction: { showingNewAgentCanvas = true }
+                )
+                .background(
+                  dropTargetedUnfiled ? palette.cyan.opacity(0.14) : Color.clear,
+                  in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .overlay(
+                  RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(
+                      dropTargetedUnfiled ? palette.cyan.opacity(0.75) : Color.clear, lineWidth: 1)
+                )
+                if !collapsedGroups.contains(.bots) {
+                  if unassignedBots.isEmpty {
+                    if sidebarQueryText.isEmpty && teams.isEmpty && sections.isEmpty && pinnedCEO == nil {
+                      sidebarEmpty(
+                        title: "No bots yet",
+                        detail: "Hire a durable teammate. Its chat stays pinned here."
+                      ) {
+                        Button("New agent") { showingNewAgentCanvas = true }
+                      }
+                    }
+                  } else {
+                    ForEach(unassignedBots) { entry in
+                      botRow(entry)
+                        .transition(.ottoUnfold(reduceMotion: motion.reduceMotion))
+                    }
                   }
                 }
-              } else {
-                ForEach(filteredRoster) { entry in
-                  botRow(entry)
-                    .transition(.ottoUnfold(reduceMotion: motion.reduceMotion))
-                }
+              }
+              .dropDestination(for: String.self) { items, _ in
+                handleSidebarDrop(items, toSection: nil)
+              } isTargeted: { targeted in
+                dropTargetedUnfiled = targeted
               }
             }
 
-            sidebarGroupHeader(.sessions, title: "sessions") {
-              Button {
-                showingSessionCreator = true
-              } label: {
-                sidebarAddGlyph(.sessions)
-              }
-              .buttonStyle(.ottoChrome(cornerRadius: 5))
-              .help("Start a session")
-              .accessibilityLabel("Start a session")
-            }
+            sidebarGroupHeader(
+              .sessions, title: "sessions", addHelp: "Start a session",
+              addAction: { showingSessionCreator = true }
+            )
             if !collapsedGroups.contains(.sessions) {
-              if filteredSessions.isEmpty {
-                if sidebarQueryText.isEmpty {
+              if visibleFilteredSessions.isEmpty {
+                if sidebarQueryText.isEmpty && sidebarFilter == .all {
                   sidebarEmpty(
                     title: "No sessions loaded",
                     detail: "One-off chats with an agent land here. They are not hired bots."
@@ -687,7 +853,7 @@ struct ChatWorkspaceView: View {
                   }
                 }
               } else {
-                ForEach(filteredSessions) { node in
+                ForEach(visibleFilteredSessions) { node in
                   sessionRow(node)
                     .transition(.ottoUnfold(reduceMotion: motion.reduceMotion))
                 }
@@ -695,14 +861,17 @@ struct ChatWorkspaceView: View {
             }
           }
           .padding(.horizontal, 10)
-          .padding(.vertical, 8)
+          .padding(.vertical, 6)
         }
       }
       // No scroll thumb in the rail: on light themes it read as a stray white bar.
       .ottoScrollChrome(showsThumb: false)
       .frame(maxHeight: .infinity)
 
-      VStack(spacing: 0) {
+      VStack(spacing: 6) {
+        SidebarCommunityCardView()
+          .padding(.horizontal, 10)
+          .padding(.bottom, 2)
         voiceControlRow
           .padding(.horizontal, 10)
           .padding(.vertical, 4)
@@ -712,6 +881,55 @@ struct ChatWorkspaceView: View {
             Rectangle().fill(palette.paper.opacity(0.06)).frame(height: 1)
           }
       }
+    }
+  }
+
+  private func sidebarFilterPill(
+    _ title: String, active: Bool, count: Int?, action: @escaping () -> Void
+  ) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        Text(title)
+          .font(.ottoDisplay(11).weight(active ? .semibold : .medium))
+          .foregroundStyle(active ? palette.paper : palette.muted)
+        if let count {
+          Text("\(count)")
+            .font(.ottoMono(8.5, weight: .bold))
+            .monospacedDigit()
+            .foregroundStyle(active ? palette.ink : palette.muted)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .background(
+              active ? palette.cyan : palette.paper.opacity(0.10),
+              in: Capsule()
+            )
+        }
+      }
+      .padding(.horizontal, 7)
+      .padding(.vertical, 3)
+      .background(
+        active ? palette.paper.opacity(0.10) : Color.clear,
+        in: RoundedRectangle(cornerRadius: 6)
+      )
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+  }
+
+  private var visibleFilteredTeams: [BotChannel] {
+    guard sidebarFilter == .attention else { return filteredTeams }
+    return filteredTeams.filter { services.isTeamRunning(channelID: $0.id) }
+  }
+
+  private var visibleFilteredRoster: [BotRosterEntry] {
+    guard sidebarFilter == .attention else { return filteredRoster }
+    return filteredRoster.filter { $0.needsYou || isBotRunning($0) }
+  }
+
+  private var visibleFilteredSessions: [OttoNode] {
+    guard sidebarFilter == .attention else { return filteredSessions }
+    return filteredSessions.filter {
+      $0.status == .waiting || $0.status == .working || $0.status == .starting
     }
   }
 
@@ -785,6 +1003,37 @@ struct ChatWorkspaceView: View {
     .onTapGesture { sidebarSearchFocused = true }
   }
 
+  private var sidebarPlusMenu: some View {
+    Menu {
+      Button {
+        showingNewAgentCanvas = true
+      } label: {
+        Label("New agent", systemImage: "person.crop.circle.badge.plus")
+      }
+      Button {
+        showingTeam = true
+      } label: {
+        Label("New channel", systemImage: "number")
+      }
+      Button {
+        showingSessionCreator = true
+      } label: {
+        Label("New session", systemImage: "bubble.left.and.bubble.right")
+      }
+    } label: {
+      Image(systemName: "plus")
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(palette.ink)
+        .frame(width: 28, height: 28)
+        .background(palette.paper.opacity(0.92), in: Circle())
+    }
+    .menuStyle(.borderlessButton)
+    .menuIndicator(.hidden)
+    .fixedSize()
+    .help("New agent, channel, or session")
+    .accessibilityLabel("New agent, channel, or session")
+  }
+
   private func sidebarActionRow(
     title: String, symbol: String, action: @escaping () -> Void
   ) -> some View {
@@ -805,12 +1054,15 @@ struct ChatWorkspaceView: View {
     .buttonStyle(.ottoChrome)
   }
 
-  private func sidebarGroupHeader<Trailing: View>(
-    _ group: SidebarGroup, title: String, @ViewBuilder trailing: () -> Trailing
+  private func sidebarGroupHeader(
+    _ group: SidebarGroup, title: String, addHelp: String, addAction: @escaping () -> Void
   ) -> some View {
     let collapsed = collapsedGroups.contains(group)
-    return HStack(spacing: 4) {
-      Button {
+    return SidebarGroupHeaderView(
+      title: title,
+      collapsed: collapsed,
+      addHelp: addHelp,
+      toggleCollapse: {
         withAnimation(motion.enter(.moderate)) {
           if collapsed {
             collapsedGroups.remove(group)
@@ -818,47 +1070,9 @@ struct ChatWorkspaceView: View {
             collapsedGroups.insert(group)
           }
         }
-      } label: {
-        HStack(spacing: 4) {
-          Text(title.uppercased())
-            .font(.ottoMicro)
-            .tracking(2.2)
-            .foregroundStyle(palette.muted)
-          Image(systemName: "chevron.down")
-            .font(.system(size: 7, weight: .bold))
-            .foregroundStyle(palette.muted)
-            .rotationEffect(.degrees(collapsed ? -90 : 0))
-            .opacity(hoveredSidebarGroup == group || collapsed ? 1 : 0)
-            .animation(motion.enter(.fast), value: collapsed)
-            .animation(motion.fade, value: hoveredSidebarGroup == group)
-          Spacer(minLength: 0)
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .help(collapsed ? "Expand \(title)" : "Collapse \(title)")
-      trailing()
-    }
-    .padding(.horizontal, 8)
-    .frame(height: 26)
-    .padding(.top, 12)
-    .onHover { hovering in
-      if hovering {
-        hoveredSidebarGroup = group
-      } else if hoveredSidebarGroup == group {
-        hoveredSidebarGroup = nil
-      }
-    }
-  }
-
-  private func sidebarAddGlyph(_ group: SidebarGroup) -> some View {
-    Image(systemName: "plus")
-      .font(.system(size: 9, weight: .bold))
-      .foregroundStyle(palette.muted)
-      .frame(width: 18, height: 18)
-      .opacity(hoveredSidebarGroup == group ? 1 : 0)
-      .animation(motion.fade, value: hoveredSidebarGroup == group)
-      .contentShape(Rectangle())
+      },
+      addAction: addAction
+    )
   }
 
   /// One rail row: a leading identity glyph, a single-line name, and an optional status dot.
@@ -900,60 +1114,22 @@ struct ChatWorkspaceView: View {
 
   private var sidebarIdentityRow: some View {
     let summary = services.presenceSummary()
-    return HStack(spacing: 8) {
-      Button {
-        openSettings()
-      } label: {
-        HStack(spacing: 6) {
-          Image(systemName: "gearshape").font(.system(size: 12))
-          Text("Settings").font(.ottoDisplay(12))
-        }
-        .foregroundStyle(palette.muted)
-        .padding(.horizontal, 6)
-        .frame(height: 26)
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.ottoChrome(cornerRadius: 6))
-      .help("Open settings")
-      .accessibilityLabel("Open settings")
-      Button {
-        NotificationCenter.default.post(name: .ottoSendFeedback, object: nil)
-      } label: {
-        Image(systemName: "bubble.left.and.exclamationmark.bubble.right")
-          .font(.system(size: 11))
-          .foregroundStyle(palette.muted)
-          .frame(width: 26, height: 26)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.ottoChrome(cornerRadius: 6))
-      .help("Send feedback")
-      .accessibilityLabel("Send feedback")
-      Button {
-        OttoCommunityLinks.openDiscord()
-      } label: {
-        DiscordGlyph(size: 12, color: palette.muted)
-          .frame(width: 26, height: 26)
-          .contentShape(Rectangle())
-      }
-      .buttonStyle(.ottoChrome(cornerRadius: 6))
-      .help("Join the Otto community on Discord")
-      .accessibilityLabel("Join the Otto community on Discord")
+    return HStack(spacing: 6) {
+      Circle()
+        .fill(summary.needsYou > 0 ? palette.cyan : palette.signal)
+        .frame(width: 6, height: 6)
+      Text(
+        (summary.needsYou > 0 ? "\(summary.needsYou) needs you" : "\(summary.active) active")
+          .uppercased()
+      )
+      .font(.ottoMicro).tracking(1.6)
+      .foregroundStyle(palette.muted)
+      .lineLimit(1)
       Spacer(minLength: 4)
-      HStack(spacing: 5) {
-        Circle()
-          .fill(summary.needsYou > 0 ? palette.cyan : palette.signal)
-          .frame(width: 6, height: 6)
-        Text(
-          (summary.needsYou > 0 ? "\(summary.needsYou) needs you" : "\(summary.active) active")
-            .uppercased()
-        )
-        .font(.ottoMicro).tracking(1.6)
-        .foregroundStyle(palette.muted)
-        .lineLimit(1)
-      }
-      .help("\(summary.active) active · \(summary.needsYou) needs you")
     }
-    .frame(height: 38)
+    .padding(.horizontal, 6)
+    .help("\(summary.active) active · \(summary.needsYou) needs you")
+    .frame(height: 32)
   }
 
   private var sidebarQueryText: String {
@@ -1098,16 +1274,17 @@ struct ChatWorkspaceView: View {
 
           creatorAction("Hire a bot", symbol: "person.crop.circle.badge.plus") {
             showingSessionCreator = false
-            sidebarList = .bots
-            showingHire = true
+            openInlineHire()
           }
           .ottoHoverItem("creator:hire")
-          creatorAction("Create a team", symbol: "person.3") {
-            showingSessionCreator = false
-            sidebarList = .bots
-            showingTeam = true
+          if !teams.isEmpty {
+            creatorAction("Create a team", symbol: "person.3") {
+              showingSessionCreator = false
+              sidebarList = .bots
+              showingTeam = true
+            }
+            .ottoHoverItem("creator:team")
           }
-          .ottoHoverItem("creator:team")
           if let selectedEntry {
             creatorAction(
               "Give \(selectedEntry.profile.name) a routine", symbol: "clock.badge.plus"
@@ -1145,64 +1322,81 @@ struct ChatWorkspaceView: View {
   }
 
   @ViewBuilder private var content: some View {
-    switch destination {
-    case .conversation:
-      if let selectedAgent {
-        conversation(for: selectedAgent)
-      } else {
-        emptyConversation
-      }
-    case .activity:
-      activityInbox
-    case .tickets:
-      TicketsView(
-        services: services, tickets: services.tickets, selection: $ticketSelection,
-        avatar: { avatarPresentation($0) },
-        openAgent: { id in openTicketChat(id) })
-    case .files:
-      resourceBrowser(
-        title: "Files & notes",
-        subtitle: "Notes and media in this profile",
-        symbol: "doc.on.doc",
-        items: libraryItems(kinds: [.markdown, .media])
-      )
-    case .routines:
-      routinesBrowser
-    case .dashboards:
-      DashboardsView(
-        services: services, cards: services.homeCards, office: services.office,
-        cardPalette: cardPalette,
-        start: startAssistant, openAutomations: { destination = .routines },
-        conversation: { nodeID in assistantConversation(nodeID) })
-    case .documents:
-      DocumentsView(
-        services: services, office: services.office, start: startAssistant,
-        delegate: delegateBoardTask,
-        agentStatus: { id in allAgentNodes.first { $0.id == id }?.status },
-        openAgent: { id in
-          // A note handed to a bot opens that bot's chat; anything else opens the session.
-          if let entry = roster.first(where: { $0.nodeID == id }) {
-            selectedProfileID = entry.profile.id
-            selectedTeamID = nil
-            destination = .conversation
-            Task { await openEntry(entry) }
-          } else if let node = allAgentNodes.first(where: { $0.id == id }) {
-            selectSession(node)
-          }
-        },
-        conversation: { nodeID in assistantConversation(nodeID) }
-      )
-    case .skills:
-      SkillsView(services: services, library: services.skills)
-    case .browser:
-      ChatBrowserPlace(
+    if showingNewAgentCanvas {
+      NewAgentCanvasView(
         services: services,
-        browser: chatBrowserNode,
-        ensureBrowser: { _ = ensureChatBrowser() },
-        start: startAssistant,
-        page: { browser, chrome in chatBrowserBody(browser, chrome: chrome) },
-        conversation: { nodeID in assistantConversation(nodeID) }
+        onCancel: { showingNewAgentCanvas = false },
+        onCreated: { profile in
+          showingNewAgentCanvas = false
+          selectHiredBot(profile, sendWelcomeKickoff: true)
+        }
       )
+    } else {
+      switch destination {
+      case .conversation:
+        if showingInlineHire {
+          InlineHireBotView(
+            services: services,
+            onCancel: { showingInlineHire = false },
+            onHired: { profile in selectHiredBot(profile, sendWelcomeKickoff: true) }
+          )
+        } else if let selectedAgent {
+          conversation(for: selectedAgent)
+        } else {
+          emptyConversation
+        }
+      case .activity:
+        activityInbox
+      case .tickets:
+        TicketsView(
+          services: services, tickets: services.tickets, selection: $ticketSelection,
+          avatar: { avatarPresentation($0) },
+          openAgent: { id in openTicketChat(id) })
+      case .files:
+        resourceBrowser(
+          title: "Files & notes",
+          subtitle: "Notes and media in this profile",
+          symbol: "doc.on.doc",
+          items: libraryItems(kinds: [.markdown, .media])
+        )
+      case .routines:
+        routinesBrowser
+      case .dashboards:
+        DashboardsView(
+          services: services, cards: services.homeCards, office: services.office,
+          cardPalette: cardPalette,
+          start: startAssistant, openAutomations: { destination = .routines },
+          conversation: { nodeID in assistantConversation(nodeID) })
+      case .documents:
+        DocumentsView(
+          services: services, office: services.office, start: startAssistant,
+          delegate: delegateBoardTask,
+          agentStatus: { id in allAgentNodes.first { $0.id == id }?.status },
+          openAgent: { id in
+            // A note handed to a bot opens that bot's chat; anything else opens the session.
+            if let entry = roster.first(where: { $0.nodeID == id }) {
+              selectedProfileID = entry.profile.id
+              selectedTeamID = nil
+              destination = .conversation
+              Task { await openEntry(entry) }
+            } else if let node = allAgentNodes.first(where: { $0.id == id }) {
+              selectSession(node)
+            }
+          },
+          conversation: { nodeID in assistantConversation(nodeID) }
+        )
+      case .skills:
+        SkillsView(services: services, library: services.skills)
+      case .browser:
+        ChatBrowserPlace(
+          services: services,
+          browser: chatBrowserNode,
+          ensureBrowser: { _ = ensureChatBrowser() },
+          start: startAssistant,
+          page: { browser, chrome in chatBrowserBody(browser, chrome: chrome) },
+          conversation: { nodeID in assistantConversation(nodeID) }
+        )
+      }
     }
   }
 
@@ -1323,7 +1517,7 @@ struct ChatWorkspaceView: View {
   private func terminalPane(_ terminal: OttoNode, showsOwner: Bool) -> some View {
     let owner = terminalOwner(terminal)
     let canOpenOwner = showsOwner && owner.map(ownerIsVisibleInChat) == true
-    return ChatAgentSnapshotHost(model: services.fleetStore.model(for: terminal.id)) { snapshot in
+    return ChatAgentSnapshotHost(fleetStore: services.fleetStore, nodeID: terminal.id) { snapshot in
       ChatTerminalPane(
         title: terminal.displayName,
         command: terminalCommand(terminal),
@@ -1832,6 +2026,29 @@ struct ChatWorkspaceView: View {
       Text(node.agentDefinition?.workingDirectory ?? services.documents.rootPath)
         .font(.ottoDisplay(11)).foregroundStyle(palette.muted).lineLimit(1).truncationMode(.middle)
         .help("Working directory; independent of project context")
+      Button {
+        withAnimation(.easeOut(duration: 0.16)) {
+          showingWorkPanel.toggle()
+          if showingWorkPanel { showingAgentDetails = false }
+        }
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: "sidebar.right")
+            .font(.system(size: 11, weight: .semibold))
+          Text(showingWorkPanel ? "Hide panel" : "Side panel")
+            .font(.ottoDisplay(11).weight(.medium))
+        }
+        .foregroundStyle(showingWorkPanel ? palette.paper : palette.muted)
+        .padding(.horizontal, 8)
+        .frame(height: 24)
+        .background(
+          showingWorkPanel ? palette.paper.opacity(0.14) : palette.paper.opacity(0.05),
+          in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+      .help(showingWorkPanel ? "Hide side work panel" : "Open side panel (Browser, Files, Terminal, Settings)")
     }.padding(.horizontal, 16).padding(.vertical, 8)
   }
 
@@ -1875,7 +2092,7 @@ struct ChatWorkspaceView: View {
   private func agentConversationBody(
     for node: OttoNode, routesMentions: Bool, isSelected: Bool
   ) -> some View {
-    ChatAgentSnapshotHost(model: services.fleetStore.model(for: node.id)) { snapshot in
+    ChatAgentSnapshotHost(fleetStore: services.fleetStore, nodeID: node.id) { snapshot in
       AgentConversationBody(
         node: node,
         snapshot: services.privateConversationSnapshot(snapshot, nodeID: node.id),
@@ -2028,10 +2245,9 @@ struct ChatWorkspaceView: View {
     .background(palette.chromeBand)
   }
 
-  /// The agent whose work controls belong in the band. Team rooms and the
-  /// library surfaces carry no per-agent controls.
+  /// The agent whose work controls belong in the band.
   private var chromeAgent: OttoNode? {
-    guard destination == .conversation, selectedTeamID == nil else { return nil }
+    guard destination == .conversation, !showingInlineHire else { return nil }
     return selectedAgent
   }
 
@@ -2364,26 +2580,65 @@ struct ChatWorkspaceView: View {
   private var workSurfacePicker: some View {
     VStack(alignment: .leading, spacing: 0) {
       Spacer()
-      VStack(alignment: .leading, spacing: 22) {
+      VStack(alignment: .leading, spacing: 8) {
         ForEach(availableWorkSurfaces) { surface in
           Button {
             openWorkSurface(surface)
           } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: 11) {
               Image(systemName: surface.symbol)
-                .font(.system(size: 13, weight: .regular))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.muted)
                 .frame(width: 18)
-              Text(surface.title)
-                .font(.ottoDisplay(14))
-              Spacer()
+              Text("Open \(surface.title)")
+                .font(.ottoDisplay(13.5).weight(.medium))
+                .foregroundStyle(palette.paper)
+              Spacer(minLength: 0)
             }
+            .padding(.horizontal, 14)
+            .frame(height: 38)
+            .background(
+              palette.paper.opacity(0.05),
+              in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+              RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(palette.paper.opacity(0.08), lineWidth: 1)
+            )
             .contentShape(Rectangle())
           }
-          .buttonStyle(.plain)
+          .buttonStyle(.ottoChrome(cornerRadius: 9))
+        }
+        if let profile = selectedEntry?.profile, selectedSessionID == nil {
+          Button {
+            editingBot = profile
+          } label: {
+            HStack(spacing: 11) {
+              Image(systemName: "gearshape")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(palette.muted)
+                .frame(width: 18)
+              Text("Open Bot settings")
+                .font(.ottoDisplay(13.5).weight(.medium))
+                .foregroundStyle(palette.paper)
+              Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: 38)
+            .background(
+              palette.paper.opacity(0.05),
+              in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+              RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .strokeBorder(palette.paper.opacity(0.08), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.ottoChrome(cornerRadius: 9))
         }
       }
-      .foregroundStyle(palette.paper)
-      .frame(width: 280)
+      .frame(width: 248)
       Spacer()
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2515,7 +2770,7 @@ struct ChatWorkspaceView: View {
       environmentRow(
         symbol: "circle.fill",
         title: entry.map { $0.needsYou ? "Needs you" : $0.presence.rawValue.capitalized }
-          ?? (services.fleet[node.id]?.state.rawValue.capitalized ?? "Idle"),
+          ?? (services.fleetStore.snapshot(for: node.id)?.state.rawValue.capitalized ?? "Idle"),
         trailing: permissionLabel(node)
       )
       if !extras.isEmpty {
@@ -2675,7 +2930,7 @@ struct ChatWorkspaceView: View {
 
   private func workFilePaths(for node: OttoNode) -> [String] {
     let fromTurn = services.turnChanges[node.id]?.files.map(\.path) ?? []
-    let fromResult = services.fleet[node.id]?.structuredResult?.filesChanged ?? []
+    let fromResult = services.fleetStore.snapshot(for: node.id)?.structuredResult?.filesChanged ?? []
     var seen = Set<String>()
     var ordered: [String] = []
     for path in (fromTurn + fromResult).reversed() {
@@ -2693,7 +2948,7 @@ struct ChatWorkspaceView: View {
   }
 
   private func workTerminal(for node: OttoNode) -> some View {
-    ChatAgentSnapshotHost(model: services.fleetStore.model(for: node.id)) { snapshot in
+    ChatAgentSnapshotHost(fleetStore: services.fleetStore, nodeID: node.id) { snapshot in
       EmulatedTerminalView(
         output: snapshot?.output ?? "",
         outputStartOffset: snapshot?.outputStartOffset ?? 0,
@@ -2827,100 +3082,25 @@ struct ChatWorkspaceView: View {
 
   private func sessionRow(_ node: OttoNode) -> some View {
     let active = destination == .conversation && selectedSessionID == node.id
-    let hovered = hoveredSessionID == node.id
     let preview = sessionPreview(node)
-    return HStack(spacing: 4) {
-      Button {
-        selectSession(node)
-      } label: {
-        HStack(spacing: 8) {
-          // Which assistant the session runs on, shown the way people recognise it: its logo.
-          AgentProviderLogo(
-            provider: node.declaredAgentProvider, size: 13,
-            color: palette.paper.opacity(active ? 0.95 : 0.75)
-          )
-          .frame(width: Self.sidebarAvatarSize, height: Self.sidebarAvatarSize)
-          .background(
-            palette.paper.opacity(active ? 0.12 : 0.06), in: RoundedRectangle(cornerRadius: 7))
-          VStack(alignment: .leading, spacing: 2) {
-            OttoWeightStableText(
-              node.displayName, size: 13, active: active,
-              activeColor: palette.paper, restingColor: palette.paper.opacity(0.86))
-            Text(preview)
-              .font(.ottoDisplay(11))
-              .foregroundStyle(palette.muted)
-              .lineLimit(1)
-              .truncationMode(.tail)
-          }
-          Spacer(minLength: 4)
-          if !hovered, node.status == .working || node.status == .starting {
-            ProgressView().controlSize(.mini)
-              .accessibilityLabel("Session running")
-              .frame(width: 18, height: 18)
-          }
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .help(preview.isEmpty ? sessionStatusLabel(node.status) : preview)
-      .accessibilityLabel("Open session \(node.displayName)")
-
-      if hovered {
-        Button {
-          beginSessionRename(node)
-        } label: {
-          Image(systemName: "pencil")
-            .font(.system(size: 10, weight: .medium))
-            .foregroundStyle(palette.muted)
-            .frame(width: 18, height: 18)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Rename session")
-        .accessibilityLabel("Rename session \(node.displayName)")
-
-        Button {
-          closeSession(node)
-        } label: {
-          Image(systemName: "xmark")
-            .font(.system(size: 8, weight: .bold))
-            .foregroundStyle(palette.muted)
-            .frame(width: 18, height: 18)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("Close session")
-        .accessibilityLabel("Close session \(node.displayName)")
-      }
-    }
-    .padding(.horizontal, 7)
-    .frame(height: 44)
-    .contentShape(Rectangle())
-    .ottoHoverItem("session:\(node.id)")
-    .onHover { hovering in
-      if hovering {
-        hoveredSessionID = node.id
-      } else if hoveredSessionID == node.id {
-        hoveredSessionID = nil
-      }
-    }
-    .contextMenu {
-      Button("Rename session…", systemImage: "pencil") { beginSessionRename(node) }
-      Button("Clear chat…", systemImage: "eraser") {
+    return SidebarSessionRowView(
+      node: node,
+      active: active,
+      preview: preview,
+      statusLabel: sessionStatusLabel(node.status),
+      avatarSize: Self.sidebarAvatarSize,
+      onSelect: { selectSession(node) },
+      onRename: { beginSessionRename(node) },
+      onClear: {
         pendingClear = ClearChatTarget(id: node.id, name: node.displayName, isBot: false)
-      }
-      Divider()
-      Button("Move up", systemImage: "chevron.up") { moveSession(node, by: -1) }
-        .disabled(filteredSessions.firstIndex(where: { $0.id == node.id }) == 0)
-      Button("Move down", systemImage: "chevron.down") { moveSession(node, by: 1) }
-        .disabled(
-          filteredSessions.firstIndex(where: { $0.id == node.id })
-            == filteredSessions.count - 1)
-      Divider()
-      Button("Close session", systemImage: "xmark", role: .destructive) {
-        closeSession(node)
-      }
-    }
+      },
+      canMoveUp: filteredSessions.firstIndex(where: { $0.id == node.id }) != 0,
+      canMoveDown: filteredSessions.firstIndex(where: { $0.id == node.id })
+        != filteredSessions.count - 1,
+      onMoveUp: { moveSession(node, by: -1) },
+      onMoveDown: { moveSession(node, by: 1) },
+      onClose: { closeSession(node) }
+    )
   }
 
   // Kept out of `body`: the inline binding and alert closures pushed Swift 6.2's type checker
@@ -2959,7 +3139,7 @@ struct ChatWorkspaceView: View {
   /// for the life of the session. Live work prefixes it so the rail doubles as a progress
   /// glance. Bots don't get this: their name already carries the identity.
   private func sessionPreview(_ node: OttoNode) -> String {
-    let snapshot = services.fleet[node.id]
+    let snapshot = services.fleetStore.snapshot(for: node.id)
     let firstAsk = snapshot?.transcript.lazy
       .filter { $0.role == .user }
       .map { Self.humanRequest($0.text) }
@@ -3025,7 +3205,7 @@ struct ChatWorkspaceView: View {
   }
 
   private func closeSession(_ node: OttoNode) {
-    if services.fleet[node.id] != nil {
+    if services.fleetStore.snapshot(for: node.id) != nil {
       Task { try? await services.stop(agentID: node.id) }
     }
     guard
@@ -3065,12 +3245,48 @@ struct ChatWorkspaceView: View {
     store.dispatch(.focusNode(agentID))
   }
 
-  private func botRow(_ entry: BotRosterEntry) -> some View {
+  private func handleSidebarDrop(_ items: [String], toSection sectionID: UUID?) -> Bool {
+    var moved = false
+    for payload in items {
+      if payload.hasPrefix("bot:"),
+        let id = UUID(uuidString: String(payload.dropFirst(4))),
+        !services.isCEO(id)
+      {
+        try? services.sidebarSections.assignBot(id, toSection: sectionID)
+        moved = true
+      } else if payload.hasPrefix("team:"),
+        let id = UUID(uuidString: String(payload.dropFirst(5)))
+      {
+        try? services.sidebarSections.assignTeam(id, toSection: sectionID)
+        moved = true
+      }
+    }
+    return moved
+  }
+
+  private func openInlineHire() {
+    sidebarList = .bots
+    destination = .conversation
+    showingSidebar = true
+    showingInlineHire = true
+  }
+
+  private func botRow(_ entry: BotRosterEntry, draggable: Bool = true) -> some View {
     let active =
-      destination == .conversation && selectedTeamID == nil && selectedSessionID == nil
+      !showingInlineHire
+      && destination == .conversation && selectedTeamID == nil && selectedSessionID == nil
       && selectedProfileID == entry.profile.id
     let preview = entry.needsYou ? "Needs you" : (entry.preview.isEmpty ? "Ready" : entry.preview)
-    return Button {
+    let roleTag: String? =
+      services.isCEO(entry.profile.id)
+      ? "CEO"
+      : (entry.profile.jobTitle?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        ? entry.profile.jobTitle
+        : (entry.profile.role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+          ? nil : entry.profile.role))
+    let currentSection = services.sidebarSections.sectionID(forBot: entry.profile.id)
+    let row = Button {
+      showingInlineHire = false
       selectedProfileID = entry.profile.id
       selectedTeamID = nil
       selectedSessionID = nil
@@ -3078,12 +3294,14 @@ struct ChatWorkspaceView: View {
       destination = .conversation
       Task { await openEntry(entry) }
     } label: {
-      sidebarRowLabel(
-        title: services.isCEO(entry.profile.id)
-          ? "\(entry.profile.name) · CEO" : entry.profile.name,
+      SidebarBotRowLabel(
+        name: entry.profile.name,
+        roleTag: roleTag,
+        preview: preview,
         active: active,
-        dot: entry.needsYou ? palette.cyan : nil,
-        running: isBotRunning(entry)
+        needsYou: entry.needsYou,
+        running: isBotRunning(entry),
+        avatarSize: Self.sidebarAvatarSize
       ) {
         profileAvatar(entry, size: Self.sidebarAvatarSize)
       }
@@ -3094,6 +3312,30 @@ struct ChatWorkspaceView: View {
     .accessibilityLabel("Open chat with \(entry.profile.name)")
     .contextMenu {
       Button("Edit bot…") { editingBot = entry.profile }
+      if !services.isCEO(entry.profile.id) {
+        Menu("Move to folder") {
+          ForEach(services.sidebarSections.sections) { section in
+            Button {
+              try? services.sidebarSections.assignBot(entry.profile.id, toSection: section.id)
+            } label: {
+              Label(
+                section.name,
+                systemImage: currentSection == section.id ? "checkmark" : "folder")
+            }
+          }
+          if currentSection != nil {
+            Divider()
+            Button("Remove from folder") {
+              try? services.sidebarSections.assignBot(entry.profile.id, toSection: nil)
+            }
+          }
+          Divider()
+          Button("New folder…", systemImage: "folder.badge.plus") {
+            newFolderDraft = ""
+            showingNewFolderAlert = true
+          }
+        }
+      }
       if let nodeID = entry.nodeID {
         Button("Clear chat…", systemImage: "eraser") {
           pendingClear = ClearChatTarget(id: nodeID, name: entry.profile.name, isBot: true)
@@ -3107,6 +3349,13 @@ struct ChatWorkspaceView: View {
           name: entry.profile.name,
           nodeID: entry.nodeID
         )
+      }
+    }
+    return Group {
+      if draggable {
+        row.draggable("bot:\(entry.profile.id.uuidString)")
+      } else {
+        row
       }
     }
   }
@@ -3131,8 +3380,9 @@ struct ChatWorkspaceView: View {
 
   private func teamRow(_ channel: BotChannel) -> some View {
     let title = teamTitle(channel)
-    let active = destination == .conversation && selectedTeamID == channel.id
+    let active = !showingInlineHire && destination == .conversation && selectedTeamID == channel.id
     return Button {
+      showingInlineHire = false
       selectedTeamID = channel.id
       selectedSessionID = nil
       sidebarList = .bots
@@ -3156,10 +3406,34 @@ struct ChatWorkspaceView: View {
     }
     .buttonStyle(.plain)
     .ottoHoverItem("team:\(channel.id)")
+    .draggable("team:\(channel.id.uuidString)")
     .help(teamSubtitle(channel))
     .accessibilityLabel("Open team \(title)")
     .contextMenu {
       Button("Edit team…") { editingTeam = channel }
+      Menu("Move to folder") {
+        let currentSection = services.sidebarSections.sectionID(forTeam: channel.id)
+        ForEach(services.sidebarSections.sections) { section in
+          Button {
+            try? services.sidebarSections.assignTeam(channel.id, toSection: section.id)
+          } label: {
+            Label(
+              section.name,
+              systemImage: currentSection == section.id ? "checkmark" : "folder")
+          }
+        }
+        if currentSection != nil {
+          Divider()
+          Button("Remove from folder") {
+            try? services.sidebarSections.assignTeam(channel.id, toSection: nil)
+          }
+        }
+        Divider()
+        Button("New folder…", systemImage: "folder.badge.plus") {
+          newFolderDraft = ""
+          showingNewFolderAlert = true
+        }
+      }
       Divider()
       Button("Delete team…", role: .destructive) {
         pendingDeletion = DeletionTarget(
@@ -3380,110 +3654,15 @@ struct ChatWorkspaceView: View {
   }
 
   private func teamComposer(_ channel: BotChannel) -> some View {
-    let choices = teamMentionChoices(channel)
-    return VStack(spacing: 7) {
-      if !choices.isEmpty {
-        VStack(spacing: 0) {
-          ForEach(Array(choices.enumerated()), id: \.element.id) { index, choice in
-            Button {
-              insertTeamMention(choice)
-            } label: {
-              HStack(spacing: 9) {
-                Image(
-                  systemName: choice.profileID == nil ? "person.3.fill" : "person.crop.circle.fill"
-                )
-                .frame(width: 22)
-                VStack(alignment: .leading, spacing: 1) {
-                  Text(choice.title).font(.ottoDisplay(11).weight(.semibold))
-                  Text("@\(choice.handle)").font(.ottoMono(7))
-                }
-                Spacer()
-                if index == teamMentionSelection {
-                  Text("↵").font(.ottoMono(7, weight: .black))
-                }
-              }
-              .foregroundStyle(index == teamMentionSelection ? palette.ink : palette.paper)
-              .padding(.horizontal, 10)
-              .frame(height: 40)
-              .background(index == teamMentionSelection ? palette.signal : Color.clear)
-              .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-          }
-        }
-        .background(palette.raised, in: RoundedRectangle(cornerRadius: 11))
-        .clipShape(RoundedRectangle(cornerRadius: 11))
-        .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.paper.opacity(0.1)))
-        .shadow(color: palette.ink.opacity(0.3), radius: 16, y: 7)
-      }
-      HStack(spacing: 7) {
-        if !teamMentions.isEmpty {
-          ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 5) {
-              ForEach(teamMentions) { mention in
-                Button {
-                  teamMentions.removeAll { $0.id == mention.id }
-                } label: {
-                  teamMentionChip(mention, style: .composer)
-                }
-                .buttonStyle(.plain)
-                .help("Remove @\(mention.handle)")
-              }
-            }
-          }
-          .fixedSize(horizontal: true, vertical: false)
-        }
-        TextField("Message \(channel.name ?? "team")", text: $teamDraft, axis: .vertical)
-          .textFieldStyle(.plain)
-          .font(.ottoDisplay(12))
-          .foregroundStyle(palette.paper)
-          .lineLimit(1...)
-          .composerScroll(maxHeight: 140)
-          .focused($teamComposerFocused)
-          .onSubmit { submitTeamComposer(channel) }
-          .onKeyPress(.upArrow) { moveTeamMentionSelection(-1, choices: choices) }
-          .onKeyPress(.downArrow) { moveTeamMentionSelection(1, choices: choices) }
-          .onChange(of: teamDraft) { _, text in
-            teamMentionSelection = 0
-            ComposerDrafts.save(text, for: "team:\(channel.id)")
-          }
-          // Each team channel keeps its own unsent text.
-          .onChange(of: channel.id, initial: true) { old, new in
-            if old != new { ComposerDrafts.save(teamDraft, for: "team:\(old)") }
-            teamDraft = ComposerDrafts.text(for: "team:\(new)")
-          }
-        Button {
-          submitTeamComposer(channel, forceSend: true)
-        } label: {
-          Image(systemName: "arrow.up")
-            .font(.system(size: 9, weight: .bold))
-            .frame(width: 27, height: 27)
-            .foregroundStyle(palette.ink)
-            .background(palette.signal, in: Circle())
-        }
-        .buttonStyle(.plain)
-        .disabled(
-          teamDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && teamMentions.isEmpty)
-      }
-      .padding(.horizontal, 11)
-      .padding(.vertical, 9)
-      .background(palette.raised, in: RoundedRectangle(cornerRadius: 14))
-      .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.paper.opacity(0.1)))
-      if let teamError {
-        Text(teamError)
-          .font(.ottoMono(7))
-          .foregroundStyle(palette.red)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
-      if let teamNotice {
-        Text(teamNotice)
-          .font(.ottoMono(7, weight: .bold))
-          .foregroundStyle(palette.signal)
-          .frame(maxWidth: .infinity, alignment: .leading)
-      }
+    let members = channel.memberProfileIDs.compactMap { services.agentProfiles.profile(id: $0) }
+    return TeamComposerView(
+      channel: channel,
+      memberProfiles: members,
+      teamError: teamError,
+      teamNotice: teamNotice
+    ) { text, prose, hasMentions in
+      submitTeamMessage(channel, text: text, prose: prose, hasMentions: hasMentions)
     }
-    .padding(.horizontal, 16)
-    .padding(.vertical, 12)
   }
 
   private enum TeamMentionChipStyle: Equatable {
@@ -3518,57 +3697,10 @@ struct ChatWorkspaceView: View {
     )
   }
 
-  private func teamMentionChoices(_ channel: BotChannel) -> [TeamMention] {
-    guard let at = teamDraft.lastIndex(of: "@") else { return [] }
-    let fragment = String(teamDraft[teamDraft.index(after: at)...])
-    guard !fragment.contains(where: { $0.isWhitespace }) else { return [] }
-    let needle = fragment.lowercased()
-    let channelMention = TeamMention(
-      id: "channel", profileID: nil, handle: "channel",
-      title: "Everyone in \(channel.name ?? "team")")
-    let members = channel.memberProfileIDs.compactMap { id -> TeamMention? in
-      guard let profile = services.agentProfiles.profile(id: id) else { return nil }
-      return TeamMention(
-        id: profile.id.uuidString, profileID: profile.id, handle: profile.handle,
-        title: profile.name)
-    }
-    return ([channelMention] + members).filter { choice in
-      !teamMentions.contains(where: { $0.id == choice.id })
-        && (needle.isEmpty || choice.handle.hasPrefix(needle)
-          || choice.title.lowercased().hasPrefix(needle))
-    }
-  }
-
-  private func insertTeamMention(_ mention: TeamMention) {
-    if let at = teamDraft.lastIndex(of: "@") {
-      teamDraft = String(teamDraft[..<at])
-    }
-    if !teamMentions.contains(where: { $0.id == mention.id }) { teamMentions.append(mention) }
-    teamMentionSelection = 0
-    teamComposerFocused = true
-  }
-
-  private func moveTeamMentionSelection(
-    _ delta: Int, choices: [TeamMention]
-  ) -> KeyPress.Result {
-    guard !choices.isEmpty else { return .ignored }
-    teamMentionSelection =
-      (teamMentionSelection + delta % choices.count + choices.count) % choices.count
-    return .handled
-  }
-
-  private func submitTeamComposer(_ channel: BotChannel, forceSend: Bool = false) {
-    let choices = teamMentionChoices(channel)
-    if !forceSend, !choices.isEmpty {
-      insertTeamMention(choices[min(teamMentionSelection, choices.count - 1)])
-      return
-    }
-    let prose = teamDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-    let prefix = teamMentions.map { "@\($0.handle)" }.joined(separator: " ")
-    let text = [prefix, prose].filter { !$0.isEmpty }.joined(separator: " ")
-    guard !text.isEmpty else { return }
-    if teamMentions.isEmpty, ["/new", "/reset"].contains(prose.lowercased()) {
-      teamDraft = ""
+  private func submitTeamMessage(
+    _ channel: BotChannel, text: String, prose: String, hasMentions: Bool
+  ) {
+    if !hasMentions, ["/new", "/reset"].contains(prose.lowercased()) {
       teamError = nil
       do {
         _ = try services.startNewTeamSession(channelID: channel.id)
@@ -3579,8 +3711,7 @@ struct ChatWorkspaceView: View {
       }
       return
     }
-    if teamMentions.isEmpty, ["/compact", "/compress"].contains(prose.lowercased()) {
-      teamDraft = ""
+    if !hasMentions, ["/compact", "/compress"].contains(prose.lowercased()) {
       teamError = nil
       do {
         _ = try services.compactTeamSession(channelID: channel.id)
@@ -3591,8 +3722,6 @@ struct ChatWorkspaceView: View {
       }
       return
     }
-    teamDraft = ""
-    teamMentions = []
     teamError = nil
     teamNotice = nil
     Task {
@@ -4105,7 +4234,7 @@ struct ChatWorkspaceView: View {
       detailLine(
         "PRESENCE",
         entry.map { $0.needsYou ? "needs you" : $0.presence.rawValue }
-          ?? (services.fleet[node.id]?.state.rawValue ?? "idle"))
+          ?? (services.fleetStore.snapshot(for: node.id)?.state.rawValue ?? "idle"))
       detailLine("CANVAS", store.activeCanvas.name)
       detailLine(
         "PRIVATE MEMORY",
@@ -4157,7 +4286,7 @@ struct ChatWorkspaceView: View {
       presentation: BotAvatarPresentation(
         id: node.id,
         name: node.displayName,
-        state: avatarState(for: services.fleet[node.id]?.state)
+        state: avatarState(for: services.fleetStore.snapshot(for: node.id)?.state)
       ),
       size: size
     )
@@ -4369,7 +4498,7 @@ struct ChatWorkspaceView: View {
   }
 
   private func agentPreview(_ node: OttoNode) -> String {
-    if let snapshot = services.fleet[node.id] {
+    if let snapshot = services.fleetStore.snapshot(for: node.id) {
       if let result = snapshot.result?.trimmingCharacters(in: .whitespacesAndNewlines),
         !result.isEmpty
       {
@@ -4401,7 +4530,7 @@ struct ChatWorkspaceView: View {
     definition.model = model
     definition.effort = effort
     store.dispatch(.setAgentDefinition(id: nodeID, definition: definition))
-    if let snapshot = services.fleet[nodeID], snapshot.exitCode == nil,
+    if let snapshot = services.fleetStore.snapshot(for: nodeID), snapshot.exitCode == nil,
       snapshot.executionMode == .interactiveProvider
     {
       Task { try? await services.restart(agentID: nodeID) }
@@ -4579,11 +4708,12 @@ private struct PluginBrandTile: View {
 }
 
 private struct ChatAgentSnapshotHost<Content: View>: View {
-  let model: AgentRuntimeModel?
+  @ObservedObject var fleetStore: AgentFleetStore
+  let nodeID: UUID
   @ViewBuilder let content: (AgentRuntimeSnapshot?) -> Content
 
   var body: some View {
-    if let model {
+    if let model = fleetStore.model(for: nodeID) {
       ChatObservedAgentSnapshot(model: model, content: content)
     } else {
       content(nil)

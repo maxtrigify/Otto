@@ -266,6 +266,7 @@ public final class ApplicationServices: ObservableObject {
   public var agentProfileList: [AgentProfile] { agentProfiles.activeProfiles }
   public let botAppearance: BotAppearanceStore
   public let botChannels: BotChannelStore
+  public let sidebarSections: SidebarSectionStore
   public let botNotes: BotNotesStore
   public let botConnections: BotConnectionsStore
   public let botWorkingSets: BotWorkingSetStore
@@ -436,6 +437,7 @@ public final class ApplicationServices: ObservableObject {
   private var appConnectionsForwarding: AnyCancellable?
   private var homeReviewsForwarding: AnyCancellable?
   private var ticketsForwarding: AnyCancellable?
+  private var sidebarSectionsForwarding: AnyCancellable?
   /// Tests stand in for handing a ticket to a bot: profile, the message and the hidden brief.
   /// Returns the chat the work runs in. Nil in the app, where the bot's own chat is used.
   var ticketDispatchOverride: (@MainActor (UUID, String, String) async throws -> UUID)?
@@ -508,6 +510,7 @@ public final class ApplicationServices: ObservableObject {
     self.agentProfiles = AgentProfileStore(workspacePath: workspacePath)
     self.botAppearance = BotAppearanceStore(workspacePath: workspacePath)
     self.botChannels = BotChannelStore(workspacePath: workspacePath)
+    self.sidebarSections = SidebarSectionStore(workspacePath: workspacePath)
     self.botNotes = BotNotesStore(workspacePath: workspacePath)
     self.botConnections = BotConnectionsStore(workspacePath: workspacePath)
     self.appConnections = appConnections ?? AppConnectionsStore(workspacePath: workspacePath)
@@ -620,6 +623,9 @@ public final class ApplicationServices: ObservableObject {
     }
     // The sidebar's Tickets count and Activity's "Needs you" follow the ticket list.
     self.ticketsForwarding = tickets.objectWillChange.sink { [weak self] _ in
+      self?.objectWillChange.send()
+    }
+    self.sidebarSectionsForwarding = sidebarSections.objectWillChange.sink { [weak self] _ in
       self?.objectWillChange.send()
     }
   }
@@ -1735,11 +1741,19 @@ public final class ApplicationServices: ObservableObject {
   func controlBotList() -> BotListOutput {
     BotListOutput(
       bots: botRoster().map { entry in
-        BotControlSummary(
+        let folder = sidebarSections.sectionID(forBot: entry.profile.id)
+          .flatMap { sidebarSections.section(id: $0)?.name }
+        let trimmedRole = entry.profile.role.trimmingCharacters(in: .whitespacesAndNewlines)
+        return BotControlSummary(
           profileID: entry.profile.id,
           name: entry.profile.name,
           handle: entry.profile.handle,
+          role: trimmedRole.isEmpty ? nil : trimmedRole,
           jobTitle: entry.profile.jobTitle,
+          isCEO: isCEO(entry.profile.id),
+          folder: folder,
+          provider: entry.profile.provider.rawValue,
+          model: entry.profile.model,
           nodeID: entry.nodeID,
           presence: entry.needsYou ? "needs-you" : entry.presence.rawValue
         )
@@ -1928,6 +1942,9 @@ public final class ApplicationServices: ObservableObject {
       return profile
     }
     let handle = trimmed.hasPrefix("@") ? String(trimmed.dropFirst()) : trimmed
+    if handle.caseInsensitiveCompare("ceo") == .orderedSame, let chief = ceoProfile {
+      return chief
+    }
     let matches = agentProfiles.activeProfiles.filter {
       $0.name.compare(trimmed, options: [.caseInsensitive, .diacriticInsensitive]) == .orderedSame
         || $0.handle.compare(handle, options: [.caseInsensitive, .diacriticInsensitive])
@@ -2047,8 +2064,11 @@ public final class ApplicationServices: ObservableObject {
         return nil
       }
       if entry.role == .user {
-        guard !text.hasPrefix("Message from 🤖") else {
-          isPrivateTurn = false
+        if text.hasPrefix("Message from 🤖") {
+          // A 1:1 teammate reply arrives wrapped in an attributed envelope. Hide the raw
+          // envelope from the DM transcript, but keep the turn private so the bot's answer
+          // relaying the teammate's result back to the user stays visible in the DM.
+          isPrivateTurn = true
           return nil
         }
         isPrivateTurn = true
@@ -2064,7 +2084,9 @@ public final class ApplicationServices: ObservableObject {
 
   @discardableResult
   public func updatePrivateContextProjection(
-    _ snapshot: AgentRuntimeSnapshot, nodeID: UUID
+    _ snapshot: AgentRuntimeSnapshot,
+    nodeID: UUID,
+    debouncePersist: Bool = false
   ) throws -> BotChannelContextProjection? {
     guard let profileID = profileID(forNode: nodeID),
       let channel = botChannels.canonicalChannel(for: profileID),
@@ -2079,7 +2101,8 @@ public final class ApplicationServices: ObservableObject {
         speaker: conversationProjects.attribution(nodeID: nodeID, at: entry.createdAt) + " "
           + speaker, text: entry.text, createdAt: entry.createdAt)
     }
-    return try botContext.project(channelID: channel.id, messages: messages)
+    return try botContext.project(
+      channelID: channel.id, messages: messages, debouncePersist: debouncePersist)
   }
 
   /// Clears one chat so its next message starts a new conversation: the messages on screen, the
@@ -2917,16 +2940,10 @@ public final class ApplicationServices: ObservableObject {
   }
 
   private func routeMentionsFromCompletedRun(_ snapshot: AgentRuntimeSnapshot) async {
-    guard !roomOnlyAgentRuns.contains(snapshot.id) else { return }
-    guard let senderID = profileID(forNode: snapshot.id) else { return }
-    guard
-      let entry = snapshot.transcript.last(where: {
-        $0.role == .assistant && $0.kind == .text
-          && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      })
-    else { return }
-    guard routedTranscriptEntryIDs.insert(entry.id).inserted else { return }
-    _ = await routeOutboundMentions(from: senderID, text: entry.text)
+    // OpenBot-style tool-only teammate messaging: bots contact teammates explicitly via
+    // `bot.message`. Scraping `@handle` out of normal user-facing DM replies caused
+    // accidental ping-pong deliveries and leaked DM replies into team rooms.
+    _ = snapshot
   }
 
   @discardableResult
@@ -3778,7 +3795,8 @@ public final class ApplicationServices: ObservableObject {
       else { return }
       if !showsOutput { snapshot = self.fleetStore.carryingPublishedOutput(snapshot) }
       self.fleetStore.update(snapshot)
-      _ = try? self.updatePrivateContextProjection(snapshot, nodeID: agentID)
+      _ = try? self.updatePrivateContextProjection(
+        snapshot, nodeID: agentID, debouncePersist: true)
     }
   }
 

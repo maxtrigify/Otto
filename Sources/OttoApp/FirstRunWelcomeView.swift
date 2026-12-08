@@ -1,3 +1,4 @@
+import AppKit
 import OttoApplicationTools
 import OttoMemory
 import OttoModels
@@ -15,6 +16,10 @@ enum FirstRunPreferences {
   static let gettingStartedDismissed = "otto.gettingStarted.dismissed"
   /// The starter agent hired on the welcome screen, named in the checklist.
   static let starterBotID = "otto.gettingStarted.botID"
+  /// Preferred default provider picked during "Connect your plan".
+  static let defaultProvider = "otto.onboarding.defaultProvider"
+  /// Saved onboarding step so macOS Quit & Reopen (after granting Screen Recording) resumes here.
+  static let resumeStep = "otto.onboarding.resumeStep"
   static let voiceCommandUsed = "otto.onboarding.voiceCommandUsed"
   static let tourCompleted = "otto.tour.home.completed"
 
@@ -32,9 +37,8 @@ struct FirstRunResult {
   var firstTask: String?
 }
 
-/// The first thing a new user sees: what Otto is, who they are, which agents are ready, and a
-/// starter agent to hire. It fills the window over the theme artwork and never blocks on
-/// voice or cloud settings; those move to Home's checklist.
+/// 3-step first-run onboarding inspired by OpenBot's calm, high-contrast flow:
+/// 1. Welcome -> 2. Connect your plan -> 3. Computer Use permissions.
 struct FirstRunWelcomeView: View {
   @Environment(\.ottoPalette) private var palette
   @Environment(\.openSettings) private var openSettings
@@ -43,582 +47,775 @@ struct FirstRunWelcomeView: View {
   let complete: (FirstRunResult) -> Void
 
   private enum Step: Int, CaseIterable {
-    case welcome, aboutYou, connect, firstAgent
+    case welcome, plan, computerUse
   }
 
   @State private var step: Step = .welcome
-  @State private var name =
-    FirstRunPreferences.preferredFirstName
-    ?? NSFullUserName().split(separator: " ").first.map(String.init) ?? ""
-  @State private var interests: Set<OnboardingInterest> = [.research]
   @State private var availability: [AgentProviderInfo] = []
   @State private var loadingProviders = true
-  @State private var starter = OnboardingInterest.research.starter
-  @State private var starterName = OnboardingInterest.research.starter.name
-  @State private var hiring = false
+  @State private var selectedProvider: AgentProvider = .codex
+  @State private var showingMoreProviders = false
+  @State private var copiedProvider: AgentProvider?
   @State private var errorMessage: String?
-  @AppStorage(OttoBuddyPreferences.enabledKey) private var ottoOnScreen = false
+  @StateObject private var desktopControl = DesktopControlSetupModel()
+
+  private let useSnapshotProviders: Bool
 
   /// `startStep` and `knownProviders` let snapshot tests render a step without a live runtime.
   init(
-    services: ApplicationServices, startStep: Int = 0, knownProviders: [AgentProviderInfo]? = nil,
+    services: ApplicationServices, startStep: Int? = nil, knownProviders: [AgentProviderInfo]? = nil,
     complete: @escaping (FirstRunResult) -> Void
   ) {
     self.services = services
     self.complete = complete
-    let step = Step(rawValue: startStep) ?? .welcome
-    _step = State(initialValue: step)
+    let initialRaw: Int
+    if let startStep {
+      initialRaw = startStep
+    } else if knownProviders == nil,
+      let saved = UserDefaults.standard.object(forKey: FirstRunPreferences.resumeStep) as? Int
+    {
+      initialRaw = saved
+    } else {
+      initialRaw = 0
+    }
+    let resolvedStep = Step(rawValue: initialRaw) ?? .welcome
+    _step = State(initialValue: resolvedStep)
     if let knownProviders {
       _availability = State(initialValue: knownProviders)
       _loadingProviders = State(initialValue: false)
-    }
-    if step == .firstAgent {
-      _starter = State(initialValue: OnboardingInterest.starter(for: [.research]))
+      self.useSnapshotProviders = true
+      if let initial = Self.defaultSelection(from: knownProviders) {
+        _selectedProvider = State(initialValue: initial)
+      }
+    } else {
+      self.useSnapshotProviders = false
     }
   }
 
   var body: some View {
     ZStack {
-      Rectangle().fill(.ultraThinMaterial).ignoresSafeArea()
-      palette.ink.opacity(0.18).ignoresSafeArea()
+      Color(red: 0.085, green: 0.088, blue: 0.095)
+        .opacity(0.96)
+        .ignoresSafeArea()
       ScrollView {
-        panel
-          .frame(maxWidth: 760)
-          .padding(.horizontal, 32)
-          .padding(.vertical, 60)
-          .frame(maxWidth: .infinity, minHeight: 0)
+        VStack(spacing: 0) {
+          progressDots
+            .padding(.bottom, 26)
+
+          Group {
+            switch step {
+            case .welcome: welcomeStep
+            case .plan: planStep
+            case .computerUse: computerUseStep
+            }
+          }
+          .transition(.opacity)
+
+          if let errorMessage {
+            Text(errorMessage)
+              .font(.ottoDisplay(12))
+              .foregroundStyle(palette.red)
+              .padding(.top, 14)
+          }
+        }
+        .frame(maxWidth: 740)
+        .padding(.horizontal, 36)
+        .padding(.vertical, 52)
+        .frame(maxWidth: .infinity, minHeight: 0)
       }
       .scrollIndicators(.hidden)
     }
-    .accessibilityIdentifier("onboarding.sheet")
-    .task { if loadingProviders { await loadProviders() } }
-  }
-
-  private var panel: some View {
-    VStack(alignment: .leading, spacing: 0) {
-      progress.padding(.bottom, 22)
-      Group {
-        switch step {
-        case .welcome: welcomeStep
-        case .aboutYou: aboutYouStep
-        case .connect: connectStep
-        case .firstAgent: firstAgentStep
-        }
-      }
-      .transition(.opacity)
-      if let errorMessage {
-        Text(errorMessage)
-          .font(.ottoDisplay(12))
-          .foregroundStyle(palette.red)
-          .padding(.top, 12)
-      }
-      footer.padding(.top, 26)
-    }
-    .padding(.horizontal, 40)
-    .padding(.top, 34)
-    .padding(.bottom, 26)
-    .background(
-      palette.raised.opacity(0.94), in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-    )
-    .overlay(
-      RoundedRectangle(cornerRadius: 22, style: .continuous)
-        .strokeBorder(palette.paper.opacity(0.10), lineWidth: 1)
-    )
-    .shadow(color: .black.opacity(0.28), radius: 40, y: 18)
-    .foregroundStyle(palette.paper)
+    .foregroundStyle(.white)
+    .preferredColorScheme(.dark)
     .animation(motion.enter(.moderate), value: step)
+    .accessibilityIdentifier("onboarding.sheet")
+    .task {
+      if loadingProviders { await loadProviders() }
+      await desktopControl.refresh()
+    }
+    .onReceive(
+      NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+    ) { _ in
+      guard !useSnapshotProviders else { return }
+      Task {
+        if step == .plan { await loadProviders() }
+        if step == .computerUse { await desktopControl.refresh() }
+      }
+    }
+    .sheet(isPresented: $showingMoreProviders) {
+      moreProvidersSheet
+    }
   }
 
-  private var progress: some View {
-    HStack(spacing: 6) {
+  // MARK: - Progress Dots
+
+  private var progressDots: some View {
+    HStack(spacing: 8) {
       ForEach(Step.allCases, id: \.self) { item in
+        let active = item == step
         Capsule()
-          .fill(item.rawValue <= step.rawValue ? palette.signal : palette.paper.opacity(0.12))
-          .frame(height: 4)
+          .fill(active ? Color.white : Color.white.opacity(0.28))
+          .frame(width: active ? 22 : 6, height: 6)
+          .animation(.easeInOut(duration: 0.2), value: step)
       }
     }
     .accessibilityElement()
     .accessibilityLabel("Step \(step.rawValue + 1) of \(Step.allCases.count)")
   }
 
-  // MARK: Steps
+  // MARK: - Step 1: Welcome
 
   private var welcomeStep: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("WELCOME TO OTTO")
-        .font(.ottoMicro)
-        .tracking(2.4)
-        .foregroundStyle(palette.signal)
-      Text("A team of AI agents that works for you.")
-        .font(.ottoDisplay(30).weight(.medium))
-        .tracking(-0.4)
+    VStack(spacing: 0) {
+      OttoFace(size: 64)
+        .padding(.bottom, 18)
+
+      Text("Welcome to Otto")
+        .font(.ottoDisplay(34).weight(.semibold))
+        .tracking(-0.5)
         .accessibilityIdentifier("onboarding.title")
-      Text(
-        "Ask for anything. Otto hands it to the right agent, shows you the work as it happens, and checks in only when it needs you."
-      )
-      .font(.ottoDisplay(15))
-      .foregroundStyle(palette.muted)
-      .fixedSize(horizontal: false, vertical: true)
+
+      Text("A team of AI agents that works for you.")
+        .font(.ottoDisplay(15))
+        .foregroundStyle(Color.white.opacity(0.62))
+        .padding(.top, 8)
+
       HStack(alignment: .top, spacing: 12) {
-        loopCard(
+        welcomeCard(
           number: 1, title: "Ask", symbol: "text.cursor",
-          detail: "Type or say what you need from Home. You can talk to Otto with ⌃⌥Space.")
-        loopCard(
+          detail: "Type or say what you need from Home. Talk to Otto anytime with ⌃⌥Space.")
+        welcomeCard(
           number: 2, title: "Agents do the work", symbol: "person.2",
           detail:
-            "Hire agents for ongoing jobs. They run on a schedule and remember what they've learnt."
+            "Hire agents for ongoing jobs. They run on a schedule and remember what they learn."
         )
-        loopCard(
+        welcomeCard(
           number: 3, title: "Hear back on Home", symbol: "sunrise",
           detail:
-            "Results, your morning brief and anything that needs a decision come back to Home.")
+            "Results, your morning brief, and anything that needs a decision come back to Home.")
       }
-      .padding(.top, 14)
-    }
-  }
+      .frame(maxWidth: 640)
+      .padding(.top, 28)
 
-  private func loopCard(number: Int, title: String, symbol: String, detail: String)
-    -> some View
-  {
-    VStack(alignment: .leading, spacing: 8) {
-      Image(systemName: symbol)
-        .font(.system(size: 18, weight: .medium))
-        .foregroundStyle(palette.signal)
-        .frame(width: 38, height: 38)
-        .background(palette.signal.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
-      Text("\(number) · \(title)").font(.ottoDisplay(14).weight(.semibold))
-      Text(detail)
-        .font(.ottoDisplay(12))
-        .foregroundStyle(palette.muted)
-        .fixedSize(horizontal: false, vertical: true)
-    }
-    .padding(14)
-    .frame(maxWidth: .infinity, alignment: .topLeading)
-    .background(palette.surface.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
-  }
+      VStack(spacing: 12) {
+        primaryPillButton("Get started") { go(.plan) }
+          .accessibilityIdentifier("onboarding.get-started")
 
-  private var aboutYouStep: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("What should we call you?").font(.ottoDisplay(30).weight(.medium))
-      Text(
-        "And what would you like a hand with first? Choose a few. We'll set Otto up around them, and you can change this any time."
-      )
-      .font(.ottoDisplay(15))
-      .foregroundStyle(palette.muted)
-      .fixedSize(horizontal: false, vertical: true)
-      fieldLabel("YOUR NAME").padding(.top, 14)
-      TextField("First name", text: $name)
-        .textFieldStyle(.plain)
-        .font(.ottoDisplay(16))
-        .padding(.horizontal, 13)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 320)
-        .background(palette.surface, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(
-          RoundedRectangle(cornerRadius: 10).strokeBorder(palette.paper.opacity(0.14))
-        )
-        .accessibilityIdentifier("onboarding.name")
-      fieldLabel("HELP ME WITH").padding(.top, 14)
-      WelcomeChipLayout(spacing: 8) {
-        ForEach(OnboardingInterest.allCases) { interest in
-          let on = interests.contains(interest)
-          Button {
-            if on { interests.remove(interest) } else { interests.insert(interest) }
-          } label: {
-            Label(interest.title, systemImage: interest.symbol)
-              .font(.ottoDisplay(13).weight(.medium))
-              .padding(.horizontal, 13)
-              .padding(.vertical, 8)
-              .foregroundStyle(on ? palette.onSignal : palette.paper)
-              .background(on ? palette.signal : palette.surface, in: Capsule())
-              .overlay(Capsule().strokeBorder(palette.paper.opacity(on ? 0 : 0.14)))
-          }
-          .buttonStyle(.plain)
-          .accessibilityAddTraits(on ? .isSelected : [])
-        }
-      }
-    }
-  }
-
-  private var readyProviders: [AgentProviderInfo] {
-    availability.filter { $0.installed && $0.compatibility == .supported }
-  }
-
-  private var connectStep: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text(
-        readyProviders.isEmpty && !loadingProviders ? "Connect an agent" : "Your agents are ready"
-      )
-      .font(.ottoDisplay(30).weight(.medium))
-      Text(connectLede)
-        .font(.ottoDisplay(15))
-        .foregroundStyle(palette.muted)
-        .fixedSize(horizontal: false, vertical: true)
-      if loadingProviders {
-        HStack(spacing: 8) {
-          ProgressView().controlSize(.small)
-          Text(services.isOnline ? "Checking this Mac…" : "Starting Otto…")
-            .font(.ottoDisplay(13))
-            .foregroundStyle(palette.muted)
-        }
-        .padding(.top, 16)
-      } else {
-        LazyVGrid(
-          columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-          spacing: 10
-        ) {
-          ForEach(primaryProviders, id: \.provider) { provider in
-            providerRow(provider)
-          }
-        }
-        .padding(.top, 14)
-        if !otherProviders.isEmpty {
-          HStack(spacing: 12) {
-            Text("Also works with").font(.ottoDisplay(12)).foregroundStyle(palette.muted)
-            ForEach(otherProviders, id: \.provider) { info in
-              AgentProviderLogo(provider: info.provider, size: 15, color: palette.paper)
-                .opacity(0.75)
-                .help(info.provider.rawValue)
-            }
-            Spacer()
-            Button("Add another…") { openSettings() }
-              .buttonStyle(.plain)
-              .font(.ottoDisplay(12).weight(.medium))
-              .foregroundStyle(palette.cyan)
-          }
-          .padding(.top, 8)
-          .padding(.horizontal, 4)
-        }
-      }
-    }
-  }
-
-  private var connectLede: String {
-    if loadingProviders { return "Otto runs on the AI apps you already use." }
-    switch readyProviders.count {
-    case 0:
-      return
-        "Otto runs on the AI apps you already use, like Claude Code or Codex. Install and sign in to one, then come back. You can carry on and do this later."
-    case 1:
-      return "Otto runs on the AI apps you already use. We found one on this Mac, so you're set."
-    default:
-      return
-        "Otto runs on the AI apps you already use. We found \(readyProviders.count) on this Mac, so you're set."
-    }
-  }
-
-  /// Ready providers first, then Claude Code and Codex even when missing, so there's always
-  /// something to act on.
-  private var primaryProviders: [AgentProviderInfo] {
-    let ready = readyProviders
-    let readyIDs = Set(ready.map(\.provider))
-    let essentials = availability.filter {
-      [.claudeCode, .codex].contains($0.provider) && !readyIDs.contains($0.provider)
-    }
-    return ready + essentials
-  }
-
-  private var otherProviders: [AgentProviderInfo] {
-    let shown = Set(primaryProviders.map(\.provider))
-    return availability.filter { !shown.contains($0.provider) && $0.provider != .shell }
-  }
-
-  private func providerRow(_ info: AgentProviderInfo) -> some View {
-    let ready = info.installed && info.compatibility == .supported
-    return HStack(spacing: 11) {
-      AgentProviderLogo(provider: info.provider, size: 18, color: palette.paper)
-        .frame(width: 34, height: 34)
-        .background(palette.ink.opacity(0.6), in: RoundedRectangle(cornerRadius: 9))
-      VStack(alignment: .leading, spacing: 2) {
-        Text(info.provider.rawValue).font(.ottoDisplay(14).weight(.semibold))
-        Text(ready ? "Ready on this Mac" : (info.installed ? "Needs an update" : "Not set up yet"))
-          .font(.ottoDisplay(11))
-          .foregroundStyle(palette.muted)
-      }
-      Spacer(minLength: 4)
-      if ready {
-        Label("Ready", systemImage: "checkmark")
-          .font(.ottoDisplay(11).weight(.semibold))
-          .foregroundStyle(palette.signal)
-      } else {
-        Button("Set up") { openSettings() }
-          .buttonStyle(.plain)
-          .font(.ottoDisplay(11).weight(.semibold))
-          .padding(.horizontal, 11)
-          .padding(.vertical, 5)
-          .foregroundStyle(palette.ink)
-          .background(palette.paper, in: Capsule())
-          .help(info.remediation ?? "Install it, sign in, then come back.")
-      }
-    }
-    .padding(12)
-    .background(palette.surface, in: RoundedRectangle(cornerRadius: 12))
-    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(palette.paper.opacity(0.08)))
-  }
-
-  private var firstAgentStep: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("Meet your first agent").font(.ottoDisplay(30).weight(.medium))
-      Text(
-        "Based on what you picked, here's an agent to start with. Hire it now, or skip and do it later from Home."
-      )
-      .font(.ottoDisplay(15))
-      .foregroundStyle(palette.muted)
-      .fixedSize(horizontal: false, vertical: true)
-      HStack(alignment: .top, spacing: 16) {
-        Text(String(starterName.prefix(1)).uppercased())
-          .font(.ottoDisplay(22).weight(.bold))
-          .foregroundStyle(palette.onAccentGradient)
-          .frame(width: 56, height: 56)
-          .background(
-            LinearGradient(
-              colors: [palette.signal, palette.cyan], startPoint: .topLeading,
-              endPoint: .bottomTrailing),
-            in: RoundedRectangle(cornerRadius: 16))
-        VStack(alignment: .leading, spacing: 10) {
-          TextField("Name", text: $starterName)
-            .textFieldStyle(.plain)
-            .font(.ottoDisplay(18).weight(.semibold))
-            .accessibilityIdentifier("onboarding.starter-name")
-          Text(starter.jobTitle).font(.ottoDisplay(13)).foregroundStyle(palette.muted)
-          detailRow("JOB", starter.responsibility)
-          detailRow("FIRST TASK", starter.firstTask)
-          detailRow("RUNS ON", starterProvider.rawValue)
-        }
-      }
-      .padding(18)
-      .background(palette.surface, in: RoundedRectangle(cornerRadius: 16))
-      .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(palette.paper.opacity(0.08)))
-      .padding(.top, 14)
-      let alternatives = OnboardingInterest.allCases.map(\.starter).filter {
-        $0.name != starter.name
-      }.prefix(3)
-      HStack(spacing: 8) {
-        Text("Or start with:").font(.ottoDisplay(12)).foregroundStyle(palette.muted)
-        ForEach(Array(alternatives), id: \.name) { option in
-          Button("\(option.name), \(option.jobTitle.lowercased())") { choose(option) }
-            .buttonStyle(.plain)
-            .font(.ottoDisplay(12))
-            .padding(.horizontal, 11)
-            .padding(.vertical, 6)
-            .background(palette.surface, in: Capsule())
-            .overlay(Capsule().strokeBorder(palette.paper.opacity(0.14)))
-        }
-      }
-      .padding(.top, 8)
-      ottoOnScreenOffer.padding(.top, 18)
-      communityOffer.padding(.top, 10)
-    }
-  }
-
-  /// The Discord is where release news, questions and other people's setups live. Offered
-  /// once here; it stays on Home's checklist and in the Chat sidebar afterwards.
-  private var communityOffer: some View {
-    HStack(alignment: .center, spacing: 14) {
-      DiscordGlyph(size: 22, color: palette.paper)
-        .frame(width: 44, height: 44)
-        .background(
-          Color(red: 88 / 255, green: 101 / 255, blue: 242 / 255),
-          in: RoundedRectangle(cornerRadius: 12))
-      VStack(alignment: .leading, spacing: 3) {
-        Text("Join the Otto community").font(.ottoDisplay(15).weight(.semibold))
-        Text(
-          "Release news, a place to ask questions, and what other people are building with Otto."
-        )
-        .font(.ottoDisplay(12))
-        .foregroundStyle(palette.muted)
-        .fixedSize(horizontal: false, vertical: true)
-      }
-      Spacer(minLength: 8)
-      Button("Open Discord") { OttoCommunityLinks.openDiscord() }
-        .buttonStyle(.plain)
-        .font(.ottoDisplay(12).weight(.semibold))
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .foregroundStyle(palette.ink)
-        .background(palette.paper, in: Capsule())
-        .accessibilityIdentifier("onboarding.join-community")
-    }
-    .padding(14)
-    .background(palette.surface, in: RoundedRectangle(cornerRadius: 16))
-    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(palette.paper.opacity(0.08)))
-  }
-
-  /// Otto on screen is opt-in: offered once here, and later from Settings or Getting started.
-  private var ottoOnScreenOffer: some View {
-    HStack(alignment: .center, spacing: 14) {
-      if let image = OttoBuddyPose.waving.image {
-        Image(nsImage: image).resizable().aspectRatio(contentMode: .fit).frame(width: 58)
-      }
-      VStack(alignment: .leading, spacing: 3) {
-        Text("Want me to hang out on your screen?").font(.ottoDisplay(15).weight(.semibold))
-        Text(
-          "I’ll stay over every app, take quick questions and tell you when work is done. Click me for shortcuts or press \(OttoBuddyPreferences.summonShortcut)."
-        )
-        .font(.ottoDisplay(12))
-        .foregroundStyle(palette.muted)
-        .fixedSize(horizontal: false, vertical: true)
-      }
-      Spacer(minLength: 8)
-      Toggle("Otto on screen", isOn: $ottoOnScreen)
-        .toggleStyle(.switch)
-        .labelsHidden()
-        .accessibilityIdentifier("onboarding.otto-on-screen")
-    }
-    .padding(14)
-    .background(palette.surface, in: RoundedRectangle(cornerRadius: 16))
-    .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(palette.paper.opacity(0.08)))
-  }
-
-  private func detailRow(_ label: String, _ value: String) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 10) {
-      Text(label)
-        .font(.ottoMicro)
-        .tracking(1.2)
-        .foregroundStyle(palette.muted)
-        .frame(width: 84, alignment: .leading)
-      Text(value).font(.ottoDisplay(13)).fixedSize(horizontal: false, vertical: true)
-    }
-  }
-
-  private func fieldLabel(_ text: String) -> some View {
-    Text(text).font(.ottoMicro).tracking(1.6).foregroundStyle(palette.muted)
-  }
-
-  // MARK: Footer
-
-  private var footer: some View {
-    HStack(spacing: 14) {
-      switch step {
-      case .welcome:
         Label(
           "Everything stays on this Mac unless you choose a cloud service.", systemImage: "lock"
         )
-        .font(.ottoDisplay(11))
-        .foregroundStyle(palette.muted)
-        Spacer()
-        primaryButton("Get started") { go(.aboutYou) }
-      case .aboutYou:
-        backButton(.welcome)
-        Spacer()
-        primaryButton("Continue") {
-          saveAboutYou()
-          go(.connect)
+        .font(.ottoDisplay(12))
+        .foregroundStyle(Color.white.opacity(0.45))
+        .padding(.top, 6)
+      }
+      .padding(.top, 32)
+    }
+  }
+
+  private func welcomeCard(number: Int, title: String, symbol: String, detail: String) -> some View
+  {
+    VStack(alignment: .leading, spacing: 8) {
+      Image(systemName: symbol)
+        .font(.system(size: 16, weight: .medium))
+        .foregroundStyle(palette.signal)
+        .frame(width: 34, height: 34)
+        .background(palette.signal.opacity(0.14), in: RoundedRectangle(cornerRadius: 9))
+      Text("\(number) · \(title)")
+        .font(.ottoDisplay(14).weight(.semibold))
+        .foregroundStyle(.white)
+      Text(detail)
+        .font(.ottoDisplay(12))
+        .foregroundStyle(Color.white.opacity(0.58))
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .padding(16)
+    .frame(maxWidth: .infinity, alignment: .topLeading)
+    .background(Color.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 14))
+    .overlay(
+      RoundedRectangle(cornerRadius: 14)
+        .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+    )
+  }
+
+  // MARK: - Step 2: Connect your plan
+
+  private var planStep: some View {
+    VStack(spacing: 0) {
+      Text("Pick your AI plan")
+        .font(.ottoDisplay(34).weight(.semibold))
+        .tracking(-0.5)
+        .accessibilityIdentifier("onboarding.plan-title")
+
+      Text("Connect once and every Otto agent can use it.")
+        .font(.ottoDisplay(15))
+        .foregroundStyle(Color.white.opacity(0.62))
+        .padding(.top, 8)
+
+      VStack(alignment: .leading, spacing: 10) {
+        Text("Your AI providers")
+          .font(.ottoDisplay(13).weight(.semibold))
+          .foregroundStyle(Color.white.opacity(0.88))
+
+        if loadingProviders {
+          HStack(spacing: 10) {
+            ProgressView().controlSize(.small)
+            Text(services.isOnline ? "Scanning installed AI plans…" : "Starting Otto…")
+              .font(.ottoDisplay(13))
+              .foregroundStyle(Color.white.opacity(0.6))
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(18)
+          .background(cardBackground, in: RoundedRectangle(cornerRadius: 14))
+          .overlay(
+            RoundedRectangle(cornerRadius: 14)
+              .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+          )
+        } else {
+          VStack(spacing: 0) {
+            ForEach(Array(visiblePlanProviders.enumerated()), id: \.element.provider) {
+              index, info in
+              planProviderRow(info)
+              if index < visiblePlanProviders.count - 1 {
+                Divider()
+                  .overlay(Color.white.opacity(0.07))
+                  .padding(.horizontal, 14)
+              }
+            }
+          }
+          .background(cardBackground, in: RoundedRectangle(cornerRadius: 14))
+          .overlay(
+            RoundedRectangle(cornerRadius: 14)
+              .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+          )
         }
-      case .connect:
-        backButton(.aboutYou)
-        Spacer()
-        primaryButton("Continue") { go(.firstAgent) }
-      case .firstAgent:
-        backButton(.connect)
-        Spacer()
-        Button("Skip for now") { complete(FirstRunResult(hiredBot: nil, firstTask: nil)) }
-          .buttonStyle(.plain)
-          .font(.ottoDisplay(13))
-          .foregroundStyle(palette.muted)
-          .disabled(hiring)
-        primaryButton(hiring ? "Hiring…" : "Hire \(displayStarterName)", prominent: true) {
-          hire()
+
+        HStack(alignment: .center, spacing: 10) {
+          Text("Each agent can use a different model later.")
+            .font(.ottoDisplay(12))
+            .foregroundStyle(Color.white.opacity(0.5))
+
+          Spacer(minLength: 8)
+
+          if !hiddenPlanProviders.isEmpty {
+            Button {
+              showingMoreProviders = true
+            } label: {
+              HStack(spacing: 6) {
+                HStack(spacing: -4) {
+                  ForEach(hiddenPlanProviders.prefix(2), id: \.provider) { info in
+                    AgentProviderLogo(provider: info.provider, size: 12, color: .white)
+                      .frame(width: 20, height: 20)
+                      .background(Color.white.opacity(0.12), in: Circle())
+                      .overlay(Circle().strokeBorder(Color.black.opacity(0.5), lineWidth: 1))
+                  }
+                }
+                Text("More providers")
+                  .font(.ottoDisplay(13).weight(.medium))
+                  .foregroundStyle(Color.white.opacity(0.84))
+              }
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("onboarding.more-providers")
+          }
         }
-        .disabled(hiring)
-        .accessibilityIdentifier("onboarding.enter-workspace")
+        .padding(.top, 2)
+      }
+      .frame(width: 500)
+      .overlay(alignment: .bottomTrailing) {
+        if !hiddenPlanProviders.isEmpty {
+          moreProvidersCallout
+            .offset(x: 162, y: 12)
+        }
+      }
+      .padding(.top, 28)
+
+      VStack(spacing: 12) {
+        primaryPillButton("Next") {
+          saveSelectedProvider()
+          go(.computerUse)
+        }
+        .accessibilityIdentifier("onboarding.plan-next")
+
+        secondaryPillButton("Back") { go(.welcome) }
+
+        Button("Start with free local models") {
+          selectedProvider = .openCode
+          saveSelectedProvider()
+          go(.computerUse)
+        }
+        .buttonStyle(.plain)
+        .font(.ottoDisplay(13).weight(.medium))
+        .foregroundStyle(Color.white.opacity(0.55))
+        .padding(.top, 8)
+        .accessibilityIdentifier("onboarding.use-free-models")
+      }
+      .padding(.top, 30)
+    }
+  }
+
+  private var moreProvidersCallout: some View {
+    VStack(alignment: .trailing, spacing: 4) {
+      VStack(alignment: .center, spacing: 1) {
+        Text("Using another tool?")
+          .font(.ottoDisplay(12).weight(.semibold))
+          .foregroundStyle(Color(red: 0.48, green: 0.56, blue: 0.98))
+        Text("Browse all providers")
+          .font(.ottoDisplay(11.5))
+          .foregroundStyle(Color.white.opacity(0.55))
+      }
+      CurvedPointerArrow()
+        .stroke(
+          Color(red: 0.48, green: 0.56, blue: 0.98).opacity(0.85),
+          style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round))
+        .frame(width: 78, height: 34)
+        .offset(x: -36)
+    }
+    .allowsHitTesting(false)
+  }
+
+  private func planProviderRow(_ info: AgentProviderInfo) -> some View {
+    let selected = selectedProvider == info.provider
+    let status = providerStatus(for: info)
+    return HStack(spacing: 12) {
+      Button {
+        selectedProvider = info.provider
+      } label: {
+        HStack(spacing: 12) {
+          ZStack {
+            Circle()
+              .strokeBorder(
+                selected ? Color.white : Color.white.opacity(0.32),
+                lineWidth: 1.5)
+              .frame(width: 17, height: 17)
+            if selected {
+              Circle()
+                .fill(Color.white)
+                .frame(width: 8, height: 8)
+            }
+          }
+
+          AgentProviderLogo(provider: info.provider, size: 20, color: .white)
+            .frame(width: 26, height: 26)
+
+          VStack(alignment: .leading, spacing: 2) {
+            Text(Self.planDisplayName(for: info.provider))
+              .font(.ottoDisplay(14).weight(.semibold))
+              .foregroundStyle(.white)
+            Text(providerSubtitle(for: info))
+              .font(.ottoDisplay(12))
+              .foregroundStyle(Color.white.opacity(0.5))
+              .lineLimit(1)
+              .truncationMode(.tail)
+          }
+        }
+        .contentShape(Rectangle())
+      }
+      .buttonStyle(.plain)
+
+      Spacer(minLength: 8)
+
+      statusBadge(status)
+
+      Button(status.actionLabel) {
+        selectedProvider = info.provider
+        openSettings()
+      }
+      .buttonStyle(.plain)
+      .font(.ottoDisplay(12.5).weight(.medium))
+      .foregroundStyle(.white)
+      .padding(.horizontal, 12)
+      .padding(.vertical, 6)
+      .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+      .overlay(
+        RoundedRectangle(cornerRadius: 8)
+          .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
+      )
+
+      Menu {
+        Button("Refresh status") {
+          Task { await loadProviders() }
+        }
+        Button("Manage accounts in Settings…") {
+          openSettings()
+        }
+        if let remediation = info.remediation, !remediation.isEmpty {
+          Divider()
+          Button(copiedProvider == info.provider ? "Copied setup instructions" : "Copy setup note")
+          {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(remediation, forType: .string)
+            copiedProvider = info.provider
+          }
+        }
+      } label: {
+        Image(systemName: "ellipsis")
+          .font(.system(size: 13, weight: .semibold))
+          .foregroundStyle(Color.white.opacity(0.55))
+          .frame(width: 24, height: 24)
+          .contentShape(Rectangle())
+      }
+      .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
+      .fixedSize()
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 13)
+    .background(selected ? Color.white.opacity(0.03) : Color.clear)
+  }
+
+  private enum PlanStatus {
+    case connected
+    case updateAvailable
+    case notInstalled
+
+    var label: String {
+      switch self {
+      case .connected: "Connected"
+      case .updateAvailable: "Update available"
+      case .notInstalled: "Not installed"
+      }
+    }
+
+    var actionLabel: String {
+      switch self {
+      case .connected, .updateAvailable: "Reconnect"
+      case .notInstalled: "Connect"
+      }
+    }
+
+    var foreground: Color {
+      switch self {
+      case .connected: Color(red: 0.31, green: 0.85, blue: 0.55)
+      case .updateAvailable: Color(red: 0.96, green: 0.67, blue: 0.25)
+      case .notInstalled: Color.white.opacity(0.55)
+      }
+    }
+
+    var background: Color {
+      switch self {
+      case .connected: Color(red: 0.12, green: 0.34, blue: 0.22).opacity(0.75)
+      case .updateAvailable: Color(red: 0.42, green: 0.26, blue: 0.08).opacity(0.78)
+      case .notInstalled: Color.white.opacity(0.08)
       }
     }
   }
 
-  private var displayStarterName: String {
-    let trimmed = starterName.trimmingCharacters(in: .whitespacesAndNewlines)
-    return trimmed.isEmpty ? starter.name : trimmed
+  private func providerStatus(for info: AgentProviderInfo) -> PlanStatus {
+    if info.installed, info.compatibility == .supported { return .connected }
+    if info.installed { return .updateAvailable }
+    return .notInstalled
   }
 
-  private func backButton(_ target: Step) -> some View {
-    Button {
-      go(target)
-    } label: {
-      Label("Back", systemImage: "chevron.left")
+  private func statusBadge(_ status: PlanStatus) -> some View {
+    Text(status.label)
+      .font(.ottoDisplay(12).weight(.medium))
+      .foregroundStyle(status.foreground)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 4)
+      .background(status.background, in: Capsule())
+  }
+
+  private func providerSubtitle(for info: AgentProviderInfo) -> String {
+    if info.provider.supportsProviderAccounts,
+      let account = services.providerAccounts.account(id: services.providerAccounts.defaultAccountID)
+    {
+      return account.name
     }
-    .buttonStyle(.plain)
-    .font(.ottoDisplay(13))
-    .foregroundStyle(palette.muted)
+    if let version = info.version, !version.isEmpty {
+      return version.hasPrefix("v") ? version : "v\(version)"
+    }
+    if info.installed, info.compatibility == .supported {
+      return "Ready on this Mac"
+    }
+    if info.installed {
+      return info.compatibilityDetail ?? "Update recommended"
+    }
+    return "Not set up yet"
   }
 
-  private func primaryButton(_ title: String, prominent: Bool = false, action: @escaping () -> Void)
-    -> some View
-  {
+  static func rankProviders(_ availability: [AgentProviderInfo]) -> [AgentProviderInfo] {
+    let popularOrder: [AgentProvider] = [
+      .codex, .claudeCode, .pi, .antigravity, .cursor, .openCode, .grok, .kimi, .hermes, .openAI,
+    ]
+    let filtered = availability.filter { $0.provider != .shell }
+    return filtered.sorted { lhs, rhs in
+      let lRank = providerTierRank(lhs)
+      let rRank = providerTierRank(rhs)
+      if lRank != rRank { return lRank < rRank }
+      let lPop = popularOrder.firstIndex(of: lhs.provider) ?? popularOrder.count
+      let rPop = popularOrder.firstIndex(of: rhs.provider) ?? popularOrder.count
+      return lPop < rPop
+    }
+  }
+
+  private static func providerTierRank(_ info: AgentProviderInfo) -> Int {
+    if info.installed, info.compatibility == .supported { return 0 }
+    if info.installed { return 1 }
+    if [.codex, .claudeCode, .pi].contains(info.provider) { return 2 }
+    return 3
+  }
+
+  private var rankedProviders: [AgentProviderInfo] {
+    Self.rankProviders(availability)
+  }
+
+  private var visiblePlanProviders: [AgentProviderInfo] {
+    let topThree = Array(rankedProviders.prefix(3))
+    if topThree.contains(where: { $0.provider == selectedProvider }) {
+      return topThree
+    }
+    if let selected = rankedProviders.first(where: { $0.provider == selectedProvider }) {
+      return [selected] + topThree.prefix(2)
+    }
+    return topThree
+  }
+
+  private var hiddenPlanProviders: [AgentProviderInfo] {
+    let visibleIDs = Set(visiblePlanProviders.map(\.provider))
+    return rankedProviders.filter { !visibleIDs.contains($0.provider) }
+  }
+
+  private var moreProvidersSheet: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack {
+        VStack(alignment: .leading, spacing: 2) {
+          Text("More AI providers")
+            .font(.ottoDisplay(18).weight(.semibold))
+          Text("Pick any provider installed on this Mac or set one up in Settings.")
+            .font(.ottoDisplay(12.5))
+            .foregroundStyle(Color.white.opacity(0.6))
+        }
+        Spacer()
+        Button("Done") { showingMoreProviders = false }
+          .buttonStyle(.plain)
+          .font(.ottoDisplay(13).weight(.semibold))
+          .padding(.horizontal, 14)
+          .padding(.vertical, 6)
+          .background(Color.white.opacity(0.12), in: Capsule())
+      }
+
+      ScrollView {
+        VStack(spacing: 0) {
+          ForEach(Array(hiddenPlanProviders.enumerated()), id: \.element.provider) { index, info in
+            planProviderRow(info)
+            if index < hiddenPlanProviders.count - 1 {
+              Divider()
+                .overlay(Color.white.opacity(0.07))
+                .padding(.horizontal, 14)
+            }
+          }
+        }
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+          RoundedRectangle(cornerRadius: 14)
+            .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+        )
+
+        if !desktopControl.screenRecording {
+          Text("macOS will ask to reopen Otto after Screen Recording — you’ll land right back here.")
+            .font(.ottoDisplay(12))
+            .foregroundStyle(Color.white.opacity(0.48))
+            .padding(.top, 2)
+        }
+      }
+      .frame(maxHeight: 360)
+    }
+    .padding(22)
+    .frame(width: 540)
+    .background(Color(red: 0.1, green: 0.105, blue: 0.115))
+    .foregroundStyle(.white)
+  }
+
+  // MARK: - Step 3: Computer Use Permissions
+
+  private var computerUseStep: some View {
+    VStack(spacing: 0) {
+      Text("Let Otto work in your apps")
+        .font(.ottoDisplay(34).weight(.semibold))
+        .tracking(-0.5)
+        .multilineTextAlignment(.center)
+        .accessibilityIdentifier("onboarding.computer-title")
+
+      ComputerUseIllustrationView()
+        .padding(.top, 26)
+
+      VStack(alignment: .leading, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
+          VStack(alignment: .leading, spacing: 3) {
+            Text("Desktop access")
+              .font(.ottoDisplay(14).weight(.semibold))
+              .foregroundStyle(.white)
+            Text("Give Otto permission to view windows and act when you approve.")
+              .font(.ottoDisplay(12.5))
+              .foregroundStyle(Color.white.opacity(0.55))
+          }
+          Spacer()
+          Button {
+            Task { await desktopControl.refresh() }
+          } label: {
+            Label("Check again", systemImage: "arrow.clockwise")
+              .font(.ottoDisplay(12.5).weight(.medium))
+              .foregroundStyle(Color.white.opacity(0.88))
+              .padding(.horizontal, 12)
+              .padding(.vertical, 7)
+              .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+              .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                  .strokeBorder(Color.white.opacity(0.11), lineWidth: 1)
+              )
+          }
+          .buttonStyle(.plain)
+          .accessibilityIdentifier("onboarding.check-permissions")
+        }
+
+        VStack(spacing: 0) {
+          permissionRow(
+            symbol: "display",
+            title: "Screen Recording",
+            detail: "Lets Otto see open windows when needed.",
+            granted: desktopControl.screenRecording
+          ) {
+            Task { await desktopControl.requestScreenRecording() }
+          }
+
+          Divider()
+            .overlay(Color.white.opacity(0.07))
+            .padding(.horizontal, 16)
+
+          permissionRow(
+            symbol: "cursorarrow",
+            title: "Accessibility",
+            detail: "Lets Otto click buttons and type in apps.",
+            granted: desktopControl.accessibility
+          ) {
+            Task { await desktopControl.requestAccessibility() }
+          }
+        }
+        .background(cardBackground, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(
+          RoundedRectangle(cornerRadius: 14)
+            .strokeBorder(Color.white.opacity(0.09), lineWidth: 1)
+        )
+
+        if !desktopControl.screenRecording {
+          Text("macOS will ask to reopen Otto after Screen Recording — you’ll land right back here.")
+            .font(.ottoDisplay(12))
+            .foregroundStyle(Color.white.opacity(0.48))
+            .padding(.top, 2)
+        }
+      }
+      .frame(width: 520)
+      .padding(.top, 24)
+
+      VStack(spacing: 12) {
+        primaryPillButton("Open Otto") {
+          finishOnboarding()
+        }
+        .accessibilityIdentifier("onboarding.enter-workspace")
+
+        secondaryPillButton("Back") { go(.plan) }
+      }
+      .padding(.top, 28)
+    }
+  }
+
+  private func permissionRow(
+    symbol: String, title: String, detail: String, granted: Bool, action: @escaping () -> Void
+  ) -> some View {
+    HStack(spacing: 14) {
+      Image(systemName: symbol)
+        .font(.system(size: 16, weight: .medium))
+        .foregroundStyle(Color(red: 0.34, green: 0.62, blue: 1.0))
+        .frame(width: 36, height: 36)
+        .background(
+          Color(red: 0.14, green: 0.28, blue: 0.48).opacity(0.55),
+          in: RoundedRectangle(cornerRadius: 9))
+
+      VStack(alignment: .leading, spacing: 2) {
+        Text(title)
+          .font(.ottoDisplay(14).weight(.semibold))
+          .foregroundStyle(.white)
+        Text(detail)
+          .font(.ottoDisplay(12.5))
+          .foregroundStyle(Color.white.opacity(0.52))
+      }
+
+      Spacer(minLength: 12)
+
+      if granted {
+        Label("Granted", systemImage: "checkmark")
+          .font(.ottoDisplay(12.5).weight(.semibold))
+          .foregroundStyle(Color(red: 0.31, green: 0.85, blue: 0.55))
+          .padding(.horizontal, 12)
+          .padding(.vertical, 6)
+          .background(
+            Color(red: 0.12, green: 0.34, blue: 0.22).opacity(0.75),
+            in: RoundedRectangle(cornerRadius: 8))
+      } else {
+        Button("Grant", action: action)
+          .buttonStyle(.plain)
+          .font(.ottoDisplay(13).weight(.semibold))
+          .foregroundStyle(.white)
+          .padding(.horizontal, 18)
+          .padding(.vertical, 7)
+          .background(
+            Color(red: 0.16, green: 0.48, blue: 0.98),
+            in: RoundedRectangle(cornerRadius: 9))
+      }
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 14)
+  }
+
+  // MARK: - Shared Controls
+
+  private var cardBackground: Color {
+    Color.white.opacity(0.045)
+  }
+
+  private func primaryPillButton(_ title: String, action: @escaping () -> Void) -> some View {
     Button(action: action) {
       Text(title)
-        .font(.ottoDisplay(14).weight(.semibold))
-        .padding(.horizontal, 20)
-        .padding(.vertical, 10)
-        .foregroundStyle(prominent ? palette.onSignal : palette.ink)
-        .background(prominent ? palette.signal : palette.paper, in: Capsule())
+        .font(.ottoDisplay(15).weight(.semibold))
+        .foregroundStyle(Color(red: 0.08, green: 0.085, blue: 0.095))
+        .frame(width: 320, height: 46)
+        .background(Color.white.opacity(0.95), in: Capsule())
     }
     .buttonStyle(.plain)
     .keyboardShortcut(.defaultAction)
   }
 
-  // MARK: Actions
+  private func secondaryPillButton(_ title: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text(title)
+        .font(.ottoDisplay(15).weight(.medium))
+        .foregroundStyle(Color.white.opacity(0.86))
+        .frame(width: 320, height: 46)
+        .background(Color.white.opacity(0.065), in: Capsule())
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
+    }
+    .buttonStyle(.plain)
+  }
+
+  // MARK: - Actions & Helpers
 
   private func go(_ target: Step) {
     errorMessage = nil
-    if target == .firstAgent, step != .firstAgent {
-      choose(OnboardingInterest.starter(for: interests))
-    }
     step = target
-  }
-
-  private func choose(_ option: StarterAgent) {
-    starter = option
-    starterName = option.name
-  }
-
-  /// The ready provider a starter agent runs on: Claude Code, then Codex, then anything ready.
-  private var starterProvider: AgentProvider {
-    let ready = readyProviders.map(\.provider)
-    return [.claudeCode, .codex].first { ready.contains($0) } ?? ready.first ?? .claudeCode
-  }
-
-  /// Saves the name for Home's greeting and both answers to this space's memory, so every
-  /// agent starts out knowing them.
-  private func saveAboutYou() {
-    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-    UserDefaults.standard.set(trimmed, forKey: FirstRunPreferences.preferredName)
-    let picks = OnboardingInterest.allCases.filter { interests.contains($0) }.map(\.title)
-    let memory = services.personalMemory
-    Task {
-      if !trimmed.isEmpty {
-        _ = try? await memory.add(
-          CompactMemoryEntry(
-            id: "onboarding-preferred-name", text: "Prefers to be called \(trimmed).",
-            source: "welcome"))
-      }
-      if !picks.isEmpty {
-        _ = try? await memory.add(
-          CompactMemoryEntry(
-            id: "onboarding-interests",
-            text: "Wants help with: \(picks.joined(separator: ", ")).", source: "welcome"))
-      }
+    if !useSnapshotProviders {
+      UserDefaults.standard.set(target.rawValue, forKey: FirstRunPreferences.resumeStep)
     }
   }
 
-  private func hire() {
-    hiring = true
-    errorMessage = nil
-    do {
-      let profile = try services.createBot(
-        BotCreationRequest(
-          name: displayStarterName,
-          role: starter.jobTitle,
-          responsibility: starter.responsibility,
-          persistResponsibilityAsJobTitle: false,
-          provider: starterProvider))
-      UserDefaults.standard.set(
-        profile.id.uuidString, forKey: FirstRunPreferences.starterBotID)
-      complete(FirstRunResult(hiredBot: profile, firstTask: starter.firstTask))
-    } catch {
-      errorMessage = error.localizedDescription
-    }
-    hiring = false
+  private func saveSelectedProvider() {
+    UserDefaults.standard.set(selectedProvider.rawValue, forKey: FirstRunPreferences.defaultProvider)
+  }
+
+  private func finishOnboarding() {
+    saveSelectedProvider()
+    UserDefaults.standard.removeObject(forKey: FirstRunPreferences.resumeStep)
+    complete(FirstRunResult(hiredBot: nil, firstTask: nil))
   }
 
   private func loadProviders() async {
@@ -627,61 +824,139 @@ struct FirstRunWelcomeView: View {
       try? await Task.sleep(for: .milliseconds(50))
     }
     do {
-      availability = try await services.providerAvailability()
+      let fetched = try await services.providerAvailability()
+      availability = fetched
+      if loadingProviders, let initial = Self.defaultSelection(from: fetched) {
+        selectedProvider = initial
+      }
     } catch {
       availability = []
     }
     loadingProviders = false
   }
+
+  static func defaultSelection(from providers: [AgentProviderInfo]) -> AgentProvider? {
+    let ready = providers.filter { $0.installed && $0.compatibility == .supported }
+    for preferred in [AgentProvider.codex, .claudeCode, .pi] {
+      if ready.contains(where: { $0.provider == preferred }) { return preferred }
+    }
+    if let firstReady = ready.first { return firstReady.provider }
+    if let firstInstalled = providers.first(where: { $0.installed && $0.provider != .shell }) {
+      return firstInstalled.provider
+    }
+    return .codex
+  }
+
+  private static func planDisplayName(for provider: AgentProvider) -> String {
+    switch provider {
+    case .codex: "ChatGPT"
+    case .claudeCode: "Claude"
+    default: provider.rawValue
+    }
+  }
 }
 
-/// Wraps chips onto as many rows as they need.
-private struct WelcomeChipLayout: Layout {
-  var spacing: CGFloat = 8
+// MARK: - Illustrations & Shapes
 
-  func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-    let rows = arrange(width: proposal.width ?? .infinity, subviews: subviews)
-    let height = rows.reduce(0) { $0 + $1.height } + spacing * CGFloat(max(0, rows.count - 1))
-    let width = rows.map(\.width).max() ?? 0
-    return CGSize(width: proposal.width ?? width, height: height)
+private struct CurvedPointerArrow: Shape {
+  func path(in rect: CGRect) -> Path {
+    var path = Path()
+    let start = CGPoint(x: rect.maxX - 4, y: rect.minY + 4)
+    let end = CGPoint(x: rect.minX + 6, y: rect.maxY - 6)
+    path.move(to: start)
+    path.addQuadCurve(
+      to: end,
+      control: CGPoint(x: rect.midX + 12, y: rect.maxY + 4))
+    // Arrowhead
+    path.move(to: CGPoint(x: end.x + 7, y: end.y - 4))
+    path.addLine(to: end)
+    path.addLine(to: CGPoint(x: end.x + 5, y: end.y + 6))
+    return path
   }
+}
 
-  func placeSubviews(
-    in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()
-  ) {
-    var y = bounds.minY
-    for row in arrange(width: bounds.width, subviews: subviews) {
-      var x = bounds.minX
-      for index in row.indices {
-        let size = subviews[index].sizeThatFits(.unspecified)
-        subviews[index].place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-        x += size.width + spacing
+/// Soft sky-blue macOS window preview showing Otto hovering with a cursor over an app window.
+private struct ComputerUseIllustrationView: View {
+  var body: some View {
+    ZStack {
+      RoundedRectangle(cornerRadius: 24, style: .continuous)
+        .fill(
+          LinearGradient(
+            colors: [
+              Color(red: 0.77, green: 0.87, blue: 0.99),
+              Color(red: 0.45, green: 0.70, blue: 0.98),
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing)
+        )
+        .overlay(
+          LinearGradient(
+            colors: [Color.white.opacity(0.28), Color.clear],
+            startPoint: .topTrailing,
+            endPoint: .bottomLeading
+          )
+          .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        )
+
+      // Stylized macOS app window
+      VStack(spacing: 0) {
+        HStack(spacing: 6) {
+          Circle().fill(Color(red: 0.99, green: 0.37, blue: 0.34)).frame(width: 9, height: 9)
+          Circle().fill(Color(red: 0.99, green: 0.74, blue: 0.24)).frame(width: 9, height: 9)
+          Circle().fill(Color(red: 0.18, green: 0.79, blue: 0.33)).frame(width: 9, height: 9)
+          Spacer()
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 28)
+        .background(Color(red: 0.88, green: 0.89, blue: 0.91))
+
+        HStack(spacing: 14) {
+          RoundedRectangle(cornerRadius: 8)
+            .fill(Color(red: 0.87, green: 0.88, blue: 0.90))
+            .frame(width: 68, height: 84)
+
+          VStack(alignment: .leading, spacing: 10) {
+            RoundedRectangle(cornerRadius: 4)
+              .fill(Color(red: 0.87, green: 0.88, blue: 0.90))
+              .frame(height: 11)
+            RoundedRectangle(cornerRadius: 4)
+              .fill(Color(red: 0.83, green: 0.84, blue: 0.86))
+              .frame(width: 112, height: 9)
+            RoundedRectangle(cornerRadius: 4)
+              .fill(Color(red: 0.83, green: 0.84, blue: 0.86))
+              .frame(width: 132, height: 9)
+            RoundedRectangle(cornerRadius: 4)
+              .fill(Color(red: 0.87, green: 0.88, blue: 0.90))
+              .frame(width: 92, height: 9)
+          }
+          Spacer(minLength: 0)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 0.96, green: 0.965, blue: 0.975))
       }
-      y += row.height + spacing
-    }
-  }
+      .frame(width: 256, height: 150)
+      .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+      .shadow(color: Color.black.opacity(0.16), radius: 14, y: 8)
 
-  private struct Row {
-    var indices: [Int] = []
-    var width: CGFloat = 0
-    var height: CGFloat = 0
-  }
+      // Otto mascot badge + crisp macOS cursor arrow floating over the top-right of the window
+      ZStack(alignment: .topLeading) {
+        OttoFace(size: 32)
+          .padding(5)
+          .background(
+            Color(red: 0.95, green: 0.31, blue: 0.25),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+          )
+          .shadow(color: Color.black.opacity(0.24), radius: 8, y: 4)
+          .offset(x: 12, y: 18)
 
-  private func arrange(width: CGFloat, subviews: Subviews) -> [Row] {
-    var rows: [Row] = [Row()]
-    for index in subviews.indices {
-      let size = subviews[index].sizeThatFits(.unspecified)
-      if !rows[rows.count - 1].indices.isEmpty,
-        rows[rows.count - 1].width + spacing + size.width > width
-      {
-        rows.append(Row())
+        Image(systemName: "cursorarrow")
+          .font(.system(size: 22, weight: .bold))
+          .foregroundStyle(.black)
+          .shadow(color: .white.opacity(0.95), radius: 1.5)
       }
-      var row = rows[rows.count - 1]
-      row.width += (row.indices.isEmpty ? 0 : spacing) + size.width
-      row.height = max(row.height, size.height)
-      row.indices.append(index)
-      rows[rows.count - 1] = row
+      .offset(x: 82, y: -34)
     }
-    return rows
+    .frame(width: 374, height: 214)
   }
 }

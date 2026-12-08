@@ -31,7 +31,7 @@ struct WorkspaceView: View {
   @State private var showingPersonalHome = true
   /// When the person last left Otto or their Mac, for opening Home on a new day.
   @State private var awaySince: Date?
-  @State private var homeDraft = ""
+  @State private var homeDraft = HomeComposerDraft()
   @State private var homeProvider: AgentProvider = .codex
   @State private var homeConversationTarget: HomeConversationTarget = .newSession
   @State private var conversationError: String?
@@ -84,7 +84,7 @@ struct WorkspaceView: View {
         .frame(width: 0, height: 0)
         .allowsHitTesting(false)
       if showingPersonalHome {
-        personalHome
+        homeWithRail
       } else {
         chatSurface
       }
@@ -97,24 +97,7 @@ struct WorkspaceView: View {
         .transition(.identity)
       }
 
-      // The surface switch shares the traffic lights' line in both surfaces, sitting just
-      // after the chat band's sidebar toggle (80pt + 26pt control + 6pt gap). Centred over
-      // content it covered the transcript and the node cards, and it moved relative to the
-      // conversation whenever the sidebar collapsed.
-      VStack {
-        HStack {
-          workspaceSurfacePicker
-            .homeTourTarget(.surfaceSwitcher)
-            .padding(.leading, 112)
-          Spacer()
-        }
-        .padding(.top, 2.5)
-        Spacer()
-      }
-      // The surfaces draw under the titlebar, so the switch has to as well. Respecting the
-      // safe area here dropped it a full row below the sidebar toggle it belongs beside.
-      .ignoresSafeArea(.container, edges: .top)
-      .zIndex(6)
+      // Home and Chat switching now lives in the unified far-left WorkspaceIconRail.
 
       VoiceShorelineGlow(voice: voice)
         .ignoresSafeArea()
@@ -195,6 +178,7 @@ struct WorkspaceView: View {
     }
     .onReceive(NotificationCenter.default.publisher(for: .ottoReplayVoiceOnboarding)) { _ in
       guard spaceVisible else { return }
+      UserDefaults.standard.removeObject(forKey: FirstRunPreferences.resumeStep)
       showingTour = false
       showingOnboarding = true
     }
@@ -251,13 +235,12 @@ struct WorkspaceView: View {
     UserDefaults.standard.set(false, forKey: FirstRunPreferences.gettingStartedDismissed)
     if let bot = result.hiredBot {
       homeConversationTarget = .bot(bot.id)
-      homeDraft = result.firstTask ?? ""
+      homeDraft.text = result.firstTask ?? ""
     }
     withAnimation(motion.exit(.moderate)) {
       showingOnboarding = false
       showingPersonalHome = true
     }
-    if !tourCompleted { startTour() }
   }
 
   private func startTour() {
@@ -271,10 +254,48 @@ struct WorkspaceView: View {
     withAnimation(motion.exit(.fast)) { showingTour = false }
   }
 
+  private var homeWithRail: some View {
+    HStack(spacing: 0) {
+      WorkspaceIconRail(
+        services: services,
+        isHome: true,
+        destination: store.snapshot.chatNavigation.destination,
+        activityCount: ActivityNeedsYou(
+          services: services, activity: services.botActivity, reviews: services.homeReviews
+        ).count,
+        ticketCount: services.tickets.open.count,
+        selectHome: {},
+        select: { target in
+          var nav = store.snapshot.chatNavigation
+          nav.destination = target
+          store.updateChatNavigation(nav)
+          store.setWorkspaceSurface(.chat)
+          withAnimation(motion.enter(.moderate)) { showingPersonalHome = false }
+        },
+        currentThemeID: store.activeCanvas.themeID,
+        selectTheme: { themeID in
+          store.dispatch(.setTheme(themeID))
+          if let registry = services.profiles, var current = services.currentProfile {
+            current.themeID = themeID
+            try? registry.update(current)
+          }
+        },
+        openSettings: { openSettings() },
+        sendFeedback: { NotificationCenter.default.post(name: .ottoSendFeedback, object: nil) },
+        openDiscord: { OttoCommunityLinks.openDiscord() }
+      )
+      .homeTourTarget(.surfaceSwitcher)
+      .padding(.top, 31)
+      .background(palette.workspaceSurface)
+      personalHome
+    }
+    .ignoresSafeArea(.container, edges: .top)
+  }
+
   private var personalHome: some View {
     PersonalHomeView(
       store: store, services: services, activity: services.botActivity,
-      brief: services.dailyBrief, draft: $homeDraft, provider: $homeProvider,
+      brief: services.dailyBrief, draftStore: homeDraft, provider: $homeProvider,
       conversationTarget: $homeConversationTarget,
       openMarkdown: openHomeMarkdown,
       openBot: { profile in
@@ -518,6 +539,9 @@ struct WorkspaceView: View {
       services: services,
       voice: voice,
       navigation: chatNavigationBinding,
+      openHome: {
+        withAnimation(motion.enter(.moderate)) { showingPersonalHome = true }
+      },
       launchAgent: {
         agentLaunchPoint = WorldPoint(
           x: store.activeCanvas.viewport.centerX,

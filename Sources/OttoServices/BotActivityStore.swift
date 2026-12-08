@@ -14,6 +14,8 @@ private struct PersistedBotActivity: Codable {
 @MainActor
 public final class BotActivityStore: ObservableObject {
   public static let currentSchemaVersion = 1
+  public static let maxHistoricalItems = 150
+  public static let maxNotifications = 150
   @Published public private(set) var items: [BotActivityItem] = []
   @Published public private(set) var notifications: [BotActivityNotification] = []
   @Published public private(set) var persistenceError: String?
@@ -78,6 +80,7 @@ public final class BotActivityStore: ObservableObject {
             deepLink: projected.deepLink, createdAt: event.timestamp))
       }
     }
+    pruneHistory()
     try? persist()
   }
 
@@ -90,7 +93,27 @@ public final class BotActivityStore: ObservableObject {
       items[index].state = .failed
       items[index].title = "Work interrupted when Otto restarted"
     }
+    pruneHistory()
     try? persist()
+  }
+
+  /// Keeps every live/needs-user item and caps historical completed/failed entries so
+  /// long-running workspaces never accumulate multi-megabyte JSON files on the main thread.
+  @discardableResult
+  private func pruneHistory() -> Bool {
+    var changed = false
+    let activeItems = items.filter { $0.state == .working || $0.state == .needsUser }
+    let historicalItems = items.filter { $0.state != .working && $0.state != .needsUser }
+    if historicalItems.count > Self.maxHistoricalItems {
+      items = (activeItems + historicalItems.prefix(Self.maxHistoricalItems))
+        .sorted { $0.updatedAt > $1.updatedAt }
+      changed = true
+    }
+    if notifications.count > Self.maxNotifications {
+      notifications = Array(notifications.suffix(Self.maxNotifications))
+      changed = true
+    }
+    return changed
   }
 
   private nonisolated static func project(_ event: OttoEvent) -> BotActivityItem? {
@@ -153,6 +176,9 @@ public final class BotActivityStore: ObservableObject {
         notifications = persisted.notifications
         lastSequence = persisted.lastSequence
         streamID = persisted.streamID
+        if pruneHistory() {
+          try? persist()
+        }
       }
       persistenceError = nil
     } catch {

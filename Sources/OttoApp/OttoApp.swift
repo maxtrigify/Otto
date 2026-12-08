@@ -7,6 +7,10 @@ import OttoServices
 import OttoTools
 import SwiftUI
 
+extension Notification.Name {
+  static let ottoOpenSettings = Notification.Name("io.openotto.open-settings")
+}
+
 @main
 struct OttoApp: App {
   @NSApplicationDelegateAdaptor(OttoApplicationDelegate.self) private var applicationDelegate
@@ -172,6 +176,7 @@ struct OttoApp: App {
       BrowserNavigationCommands(uiState: uiState)
       CommandGroup(after: .appInfo) {
         Button("Check for Updates…") { updates.checkNow() }
+        Button("Toggle Side Agent Dock") { SideAgentDockController.shared.toggleDockVisibility() }
       }
       // Otto is a single-window app: there is no New Window, and ⌘W closes the window.
       CommandGroup(replacing: .newItem) {}
@@ -261,6 +266,8 @@ struct OttoApp: App {
       CompletionNotificationSettingsView()
     case .ottoOnScreen:
       OttoBuddySettingsView()
+    case .agentDock:
+      AgentDockSettingsView(services: services)
     case .desktop:
       DesktopControlSettingsView()
     case .agents:
@@ -300,6 +307,14 @@ struct OttoApp: App {
       .sheet(isPresented: $updates.isPresentingUpdateSheet) {
         AppUpdateSheet(controller: updates)
       }
+      .onReceive(NotificationCenter.default.publisher(for: .ottoOpenSettings)) { _ in
+        openSettings()
+      }
+      .overlay(alignment: .topTrailing) {
+        FloatingUpdateToastView(controller: updates)
+          .padding(.top, 14)
+          .padding(.trailing, 16)
+      }
       .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification))
     {
       _ in
@@ -317,7 +332,7 @@ struct OttoApp: App {
 }
 
 enum OttoSettingsPage: String, CaseIterable, Identifiable {
-  case voice, shortcuts, appearance, notifications, ottoOnScreen, desktop, agents, models,
+  case voice, shortcuts, appearance, notifications, agentDock, ottoOnScreen, desktop, agents, models,
     accounts, summarizer, websites, connectors, cloud, backup
 
   static let storageKey = "otto.settings.selectedPage"
@@ -330,6 +345,7 @@ enum OttoSettingsPage: String, CaseIterable, Identifiable {
     case .shortcuts: "Shortcuts"
     case .appearance: "Appearance"
     case .notifications: "Notifications"
+    case .agentDock: "Agent Dock"
     case .ottoOnScreen: "Otto on Screen"
     case .desktop: "Desktop Control"
     case .agents: "Agents"
@@ -349,6 +365,7 @@ enum OttoSettingsPage: String, CaseIterable, Identifiable {
     case .shortcuts: "keyboard"
     case .appearance: "textformat.size"
     case .notifications: "bell"
+    case .agentDock: "dock.rectangle"
     case .ottoOnScreen: "eyes"
     case .desktop: "macwindow.on.rectangle"
     case .agents: "sparkles"

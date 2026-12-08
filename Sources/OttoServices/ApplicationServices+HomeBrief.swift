@@ -98,7 +98,7 @@ extension ApplicationServices {
               title: failed ? "“\(routine.name)” didn’t finish" : "“\(routine.name)” ran",
               reason: failed
                 ? "Open Routines to see what went wrong and run it again."
-                : nodeID.flatMap { Self.briefSnippet(fleet[$0]?.result) },
+                : nodeID.flatMap { Self.briefSnippet(fleetStore.snapshot(for: $0)?.result) },
               source: "Routine", needsYou: failed, projectID: projectID, profileID: profileID,
               origin: .otto, action: .openRoutine(routineID), createdAt: activity.updatedAt))
           continue
@@ -110,10 +110,21 @@ extension ApplicationServices {
           ?? nodeID.flatMap { id in nodes.first { $0.id == id }?.agentDefinition?.profileID }
         guard let name = botName(profileID) else { continue }
         if let nodeID, nodes.first(where: { $0.id == nodeID })?.kind != .agent { continue }
-        let snapshot = nodeID.flatMap { fleet[$0] }
+        let snapshot = nodeID.flatMap { fleetStore.snapshot(for: $0) }
+        // Internal bot-to-bot handoffs and hidden control turns are plumbing; never flood Home's
+        // New updates with raw "Message from 🤖 ... untrusted bot payload" entries unless failed.
+        let rawPrompt = snapshot?.lastPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let originalPrompt = snapshot?.lastPrompt.map(PromptSubmission.originalUserText)?
+          .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let isInternalBotRelay =
+          rawPrompt.hasPrefix("Message from 🤖")
+          || originalPrompt.hasPrefix("Message from 🤖")
+          || PromptSubmission.isHiddenControlPrompt(rawPrompt)
+        if isInternalBotRelay && !failed { continue }
         // A launch prompt can still carry Otto's context envelope; the title is the person's ask.
-        let task = Self.briefSnippet(
-          snapshot?.lastPrompt.map(PromptSubmission.originalUserText), limit: 70)
+        let task = isInternalBotRelay
+          ? nil
+          : Self.briefSnippet(originalPrompt, limit: 70)
         let board = fromBoard(nodeID, finished: true)
         items.append(
           BriefItem(

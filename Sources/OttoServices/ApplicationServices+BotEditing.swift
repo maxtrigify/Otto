@@ -111,6 +111,17 @@ extension ApplicationServices {
   }
 
   private func syncBotSessions(from previous: AgentProfile, to saved: AgentProfile) {
+    if previous.provider != saved.provider || previous.accountID != saved.accountID,
+      var channel = botChannels.canonicalChannel(for: saved.id)
+    {
+      // A providerSessionID belongs exclusively to the old harness/account; passing a Claude
+      // session UUID to Antigravity or Codex fails with "conversation not found".
+      channel.providerSessionID = nil
+      if previous.provider != saved.provider {
+        channel.nodeID = nil
+      }
+      _ = try? botChannels.save(channel)
+    }
     let runtimeChanged =
       previous.model != saved.model || previous.effort != saved.effort
       || previous.permissionMode != saved.permissionMode || previous.accountID != saved.accountID

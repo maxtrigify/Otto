@@ -109,11 +109,21 @@ extension ApplicationServices {
     let instructions =
       suppliedInstructions.flatMap { $0.isEmpty ? nil : $0 }
       ?? Self.generatedBotInstructions(name: name, responsibility: responsibility)
+    let persistedJobTitle: String? = {
+      guard request.persistResponsibilityAsJobTitle else { return nil }
+      let firstLine =
+        responsibility
+        .components(separatedBy: .newlines)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .first(where: { !$0.isEmpty }) ?? responsibility
+      guard firstLine.count > 80 else { return firstLine }
+      return String(firstLine.prefix(79)).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }()
     var profile = AgentProfile(
       id: request.profileID ?? UUID(),
       name: name,
       role: request.role,
-      jobTitle: request.persistResponsibilityAsJobTitle ? responsibility : nil,
+      jobTitle: persistedJobTitle,
       instructions: instructions,
       provider: request.provider,
       accountID: request.accountID,

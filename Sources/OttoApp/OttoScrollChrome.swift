@@ -98,20 +98,33 @@ private struct OttoScrollChromeModifier: ViewModifier {
       .onScrollGeometryChange(for: OttoScrollMetrics.self) { geometry in
         OttoScrollMetrics(
           offset: CGPoint(
-            x: geometry.contentOffset.x + geometry.contentInsets.leading,
-            y: geometry.contentOffset.y + geometry.contentInsets.top),
-          content: geometry.contentSize,
-          container: geometry.containerSize)
+            x: (geometry.contentOffset.x + geometry.contentInsets.leading).rounded(),
+            y: (geometry.contentOffset.y + geometry.contentInsets.top).rounded()),
+          content: CGSize(
+            width: geometry.contentSize.width.rounded(),
+            height: geometry.contentSize.height.rounded()),
+          container: CGSize(
+            width: geometry.containerSize.width.rounded(),
+            height: geometry.containerSize.height.rounded()))
       } action: { _, next in
+        guard next != metrics else { return }
         let moved = next.offset != metrics.offset
         metrics = next
-        if moved { noteScroll() }
+        if moved && showsThumb { noteScroll() }
       }
-      .mask { fadeMask }
+      .mask {
+        if leadingFade > 0.5 || trailingFade > 0.5 {
+          fadeMask
+        } else {
+          Color.black
+        }
+      }
       .overlay(alignment: axis == .vertical ? .trailing : .bottom) {
         if showsThumb { track }
       }
-      .onHover { hoveringArea = $0 }
+      .onHover { hovering in
+        if showsThumb, hoveringArea != hovering { hoveringArea = hovering }
+      }
   }
 
   private func noteScroll() {
@@ -214,5 +227,18 @@ private struct OttoScrollChromeModifier: ViewModifier {
       value: thumbVisible
     )
     .allowsHitTesting(thumbVisible && position != nil)
+  }
+}
+
+private struct ConditionalScrollMask<Mask: View>: ViewModifier {
+  let active: Bool
+  @ViewBuilder let maskContent: () -> Mask
+
+  func body(content: Content) -> some View {
+    if active {
+      content.mask(maskContent)
+    } else {
+      content
+    }
   }
 }

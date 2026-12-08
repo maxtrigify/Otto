@@ -91,9 +91,25 @@ final class DesktopControlSetupModel: ObservableObject {
     await refresh()
   }
 
+  /// Prompts macOS to register Otto in Accessibility and opens the Privacy & Security pane.
+  func requestAccessibility() async {
+    let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+    let trusted = AXIsProcessTrustedWithOptions(options)
+    if !trusted {
+      Self.openPrivacyPane("Privacy_Accessibility")
+    }
+    await refresh()
+  }
+
   private static func openPrivacyPane(_ anchor: String) {
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)") {
+    if let url = URL(
+      string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(anchor)"
+    ) {
       NSWorkspace.shared.open(url)
+    } else if let fallback = URL(
+      string: "x-apple.systempreferences:com.apple.preference.security?\(anchor)"
+    ) {
+      NSWorkspace.shared.open(fallback)
     }
   }
 

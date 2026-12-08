@@ -102,11 +102,19 @@ struct WelcomeSuggestion: Identifiable {
     .init(symbol: "ladybug", label: "Fix a failure", seed: "Find and fix "),
   ]
 
+  nonisolated(unsafe) private static let gitDirectoryCache = NSCache<NSString, NSNumber>()
+
   /// Code prompts only make sense when the chat works inside a git checkout.
   static func forDirectory(_ path: String?) -> [WelcomeSuggestion] {
     guard let path, !path.isEmpty else { return workspace }
+    let key = path as NSString
+    if let cached = gitDirectoryCache.object(forKey: key) {
+      return cached.boolValue ? code : workspace
+    }
     let git = URL(fileURLWithPath: path).appendingPathComponent(".git").path
-    return FileManager.default.fileExists(atPath: git) ? code : workspace
+    let exists = FileManager.default.fileExists(atPath: git)
+    gitDirectoryCache.setObject(NSNumber(value: exists), forKey: key)
+    return exists ? code : workspace
   }
 }
 
@@ -218,5 +226,45 @@ struct WelcomeCrewFace: View {
     .zIndex(hovering ? 1 : 0)
     .animation(.easeOut(duration: 0.16), value: hovering)
     .accessibilityLabel("Mention \(profile.name)")
+  }
+}
+
+/// Shared pointer coordinates for the welcome face. Only `WelcomeOttoFaceView` reads `location`,
+/// so moving the pointer across the welcome pane never re-evaluates `AgentConversationBody`.
+@MainActor
+@Observable
+final class WelcomeFacePointer {
+  var location: CGPoint?
+}
+
+struct WelcomeOttoFaceView: View {
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  let pointer: WelcomeFacePointer
+  let center: CGPoint
+  let size: Double
+  let nodeID: UUID
+  @State private var blinking = false
+
+  private var look: CGSize {
+    guard let point = pointer.location else { return .zero }
+    let dx = point.x - center.x
+    let dy = point.y - center.y
+    let distance = max(1, (dx * dx + dy * dy).squareRoot())
+    let reach = min(1, distance / 240)
+    return CGSize(width: dx / distance * reach, height: dy / distance * reach)
+  }
+
+  var body: some View {
+    OttoFace(size: size, look: look, blinking: blinking)
+      .task(id: nodeID) {
+        guard !reduceMotion else { return }
+        while !Task.isCancelled {
+          try? await Task.sleep(for: .seconds(Double.random(in: 3.5...6)))
+          guard !Task.isCancelled else { return }
+          blinking = true
+          try? await Task.sleep(for: .milliseconds(140))
+          blinking = false
+        }
+      }
   }
 }

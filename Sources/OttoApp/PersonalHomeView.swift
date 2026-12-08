@@ -12,7 +12,7 @@ struct PersonalHomeView: View {
   @ObservedObject var services: ApplicationServices
   @ObservedObject var activity: BotActivityStore
   @ObservedObject var brief: DailyBriefStore
-  @Binding var draft: String
+  let draftStore: HomeComposerDraft
   @Binding var provider: AgentProvider
   @Binding var conversationTarget: HomeConversationTarget
   let openMarkdown: (String) -> Void
@@ -22,6 +22,72 @@ struct PersonalHomeView: View {
   let openLibrary: (ChatSurfaceDestination) -> Void
   let hireBot: () -> Void
   let submit: (HomeConversationTarget, AgentProvider, String) async throws -> Void
+
+  init(
+    store: CanvasStore,
+    services: ApplicationServices,
+    activity: BotActivityStore,
+    brief: DailyBriefStore,
+    draftStore: HomeComposerDraft,
+    provider: Binding<AgentProvider>,
+    conversationTarget: Binding<HomeConversationTarget>,
+    openMarkdown: @escaping (String) -> Void,
+    openBot: @escaping (AgentProfile) -> Void,
+    openAgent: @escaping (UUID) -> Void,
+    openCloud: @escaping () -> Void,
+    openLibrary: @escaping (ChatSurfaceDestination) -> Void,
+    hireBot: @escaping () -> Void,
+    submit: @escaping (HomeConversationTarget, AgentProvider, String) async throws -> Void
+  ) {
+    self.store = store
+    self.services = services
+    self.activity = activity
+    self.brief = brief
+    self.draftStore = draftStore
+    self._provider = provider
+    self._conversationTarget = conversationTarget
+    self.openMarkdown = openMarkdown
+    self.openBot = openBot
+    self.openAgent = openAgent
+    self.openCloud = openCloud
+    self.openLibrary = openLibrary
+    self.hireBot = hireBot
+    self.submit = submit
+  }
+
+  init(
+    store: CanvasStore,
+    services: ApplicationServices,
+    activity: BotActivityStore,
+    brief: DailyBriefStore,
+    draft: Binding<String>,
+    provider: Binding<AgentProvider>,
+    conversationTarget: Binding<HomeConversationTarget>,
+    openMarkdown: @escaping (String) -> Void,
+    openBot: @escaping (AgentProfile) -> Void,
+    openAgent: @escaping (UUID) -> Void,
+    openCloud: @escaping () -> Void,
+    openLibrary: @escaping (ChatSurfaceDestination) -> Void,
+    hireBot: @escaping () -> Void,
+    submit: @escaping (HomeConversationTarget, AgentProvider, String) async throws -> Void
+  ) {
+    self.init(
+      store: store,
+      services: services,
+      activity: activity,
+      brief: brief,
+      draftStore: HomeComposerDraft(draft.wrappedValue),
+      provider: provider,
+      conversationTarget: conversationTarget,
+      openMarkdown: openMarkdown,
+      openBot: openBot,
+      openAgent: openAgent,
+      openCloud: openCloud,
+      openLibrary: openLibrary,
+      hireBot: hireBot,
+      submit: submit
+    )
+  }
 
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
   @AppStorage(OttoPreferenceKey.latestSelectedTheme) private var latestSelectedTheme = ""
@@ -106,10 +172,11 @@ struct PersonalHomeView: View {
     }
   }
   private var sessions: [OttoNode] {
-    homeSessionNodes(
+    let currentRoster = allRoster
+    return homeSessionNodes(
       canvases: store.snapshot.canvases,
-      botProfileIDs: Set(allRoster.map { $0.profile.id }),
-      botNodeIDs: Set(allRoster.compactMap(\.nodeID)),
+      botProfileIDs: Set(currentRoster.map { $0.profile.id }),
+      botNodeIDs: Set(currentRoster.compactMap(\.nodeID)),
       backgroundNodeIDs: services.office.boundSessionIDs
     ).filter { inProfile(nodeID: $0.id) }
   }
@@ -168,7 +235,9 @@ struct PersonalHomeView: View {
   }
 
   private var activeAgentCount: Int {
-    services.fleet.values.filter { $0.state == .starting || $0.state == .working }.count
+    services.fleetStore.models.values.count {
+      $0.snapshot.state == .starting || $0.snapshot.state == .working
+    }
   }
   private var attention: [AgentAttentionItem] {
     services.attentionItems.filter { $0.state == .waitingPermission || $0.state == .waitingUser }
@@ -322,130 +391,19 @@ struct PersonalHomeView: View {
   }
 
   private var composer: some View {
-    VStack(alignment: .leading, spacing: 14) {
-      if !pendingPastes.isEmpty || !pendingImages.isEmpty {
-        ScrollView(.horizontal) {
-          HStack(spacing: 7) {
-            ForEach(pendingPastes) { paste in
-              ChatPastedTextChip(
-                paste: paste, scale: 1.3, foreground: cardPalette.muted,
-                background: cardPalette.paper.opacity(0.08)
-              ) {
-                pendingPastes.removeAll { $0.id == paste.id }
-              }
-            }
-            ForEach(pendingImages) { image in
-              HStack(spacing: 6) {
-                if let thumbnail = NSImage(contentsOfFile: image.path) {
-                  Image(nsImage: thumbnail)
-                    .resizable().scaledToFill()
-                    .frame(width: 34, height: 34)
-                    .clipShape(RoundedRectangle(cornerRadius: 5))
-                }
-                Text(image.name).font(.ottoDisplay(10)).lineLimit(1)
-                Button {
-                  pendingImages.removeAll { $0.id == image.id }
-                } label: {
-                  Image(systemName: "xmark.circle.fill")
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Remove \(image.name)")
-              }
-              .foregroundStyle(cardPalette.muted)
-              .padding(7)
-              .background(cardPalette.paper.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
-            }
-          }
-        }
-        .scrollIndicators(.hidden)
-        .frame(height: 48)
-        .disabled(submitting)
-      }
-      TextField(composerPlaceholder, text: $draft, axis: .vertical)
-        .font(.ottoDisplay(15))
-        .textFieldStyle(.plain)
-        // Typed text follows the composer's own colours, never the photo-dependent page ink,
-        // or light themes write dark text on the dark plate.
-        .foregroundStyle(cardPalette.paper)
-        .tint(cardPalette.signal)
-        .lineLimit(2...)
-        .composerScroll(maxHeight: 190)
-        .focused($composerFocused)
-        .onSubmit(send)
-        .accessibilityLabel("Home task")
-        .disabled(submitting)
-        // Large pastes become chips so the field stays short and typing stays fast.
-        .background {
-          ChatComposerKeyMonitor(
-            isEnabled: composerFocused && !submitting,
-            onPasteImage: attachImagesFromPasteboard,
-            onPasteLargeText: attachTextFromPasteboard
-          )
-        }
-      HStack(spacing: 8) {
-        conversationPicker
-        Spacer()
-        if conversationTarget == .newSession {
-          Menu {
-            ForEach(
-              [
-                AgentProvider.codex, .claudeCode, .hermes, .kimi, .cursor, .openCode, .pi,
-                .antigravity, .grok,
-              ],
-              id: \.self
-            ) { option in
-              Button(option.rawValue) { provider = option }
-            }
-          } label: {
-            HStack(spacing: 5) {
-              Text(provider.rawValue)
-            }
-          }
-          .menuStyle(.borderlessButton)
-          .fixedSize()
-          .accessibilityLabel("Home agent provider")
-          .disabled(submitting)
-        } else {
-          Text("Saved conversation").lineLimit(1)
-        }
-        Button(action: send) {
-          Group {
-            if submitting {
-              ProgressView().controlSize(.mini)
-            } else {
-              Image(systemName: "arrow.up").font(.system(size: 13, weight: .semibold))
-            }
-          }
-          .frame(width: 30, height: 30)
-          .foregroundStyle(cardPalette.ink)
-          .background(cardPalette.signal, in: RoundedRectangle(cornerRadius: 9))
-        }
-        .buttonStyle(.plain)
-        .disabled(submitting || composedPrompt == nil)
-        .opacity(composedPrompt == nil ? 0.4 : 1)
-        .accessibilityLabel("Start home task")
-        .help(
-          conversationTarget == .newSession ? "Start a new session" : "Send to this conversation")
-      }
-      .font(.ottoDisplay(10))
-      .foregroundStyle(cardPalette.muted)
-      if let error {
-        Text(error).font(.ottoDisplay(11)).foregroundStyle(.orange)
-          .fixedSize(horizontal: false, vertical: true)
-      }
-    }
-    .padding(18)
-    // The composer is a solid plate in the card colours, whatever the photo behind it.
-    .background(
-      cardPalette.ink.opacity(reduceTransparency ? 1 : 0.94),
-      in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+    PersonalHomeComposer(
+      draftStore: draftStore,
+      placeholder: composerPlaceholder,
+      cardPalette: cardPalette,
+      cardColorScheme: cardColorScheme,
+      reduceTransparency: reduceTransparency,
+      workspacePath: services.defaultWorkspacePath,
+      conversationTarget: conversationTarget,
+      provider: $provider,
+      submitting: $submitting,
+      conversationPicker: AnyView(conversationPicker),
+      submit: submit
     )
-    .overlay(
-      RoundedRectangle(cornerRadius: 16, style: .continuous)
-        .strokeBorder(cardPalette.paper.opacity(0.12), lineWidth: 1)
-    )
-    .shadow(color: .black.opacity(0.18), radius: 20, y: 8)
-    .environment(\.colorScheme, cardColorScheme)
   }
 
   private func shortcut(_ title: String, symbol: String, destination: ChatSurfaceDestination)
@@ -491,7 +449,7 @@ struct PersonalHomeView: View {
           conversationTarget = .newSession
           let when =
             event.time.map { " at \($0.formatted(date: .omitted, time: .shortened))" } ?? ""
-          draft =
+          draftStore.text =
             "Prep me for “\(event.title)”\(when). Pull together who is attending, what we last discussed, open questions and what I should decide. Use my connected tools; don’t send anything."
         },
         workOn: { item, botID in workOn(item, botID: botID) },
@@ -993,29 +951,6 @@ struct PersonalHomeView: View {
     return node.kind == .terminal ? "Terminal · \(node.displayName)" : node.displayName
   }
 
-  private var composedPrompt: String? {
-    let typed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-    return ChatImageAttachmentStore.compose(
-      typed: typed.isEmpty ? nil : typed, pastes: pendingPastes, images: pendingImages)
-  }
-
-  private func attachImagesFromPasteboard() {
-    error = nil
-    let directory = (services.defaultWorkspacePath as NSString).appendingPathComponent(
-      ".otto/chat-attachments")
-    do {
-      pendingImages.append(
-        contentsOf: try ChatImageAttachmentStore(directory: directory).paste(from: .general))
-    } catch {
-      self.error = "Couldn’t attach image: \(error.localizedDescription)"
-    }
-  }
-
-  private func attachTextFromPasteboard() {
-    guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
-    pendingPastes.append(ChatPastedText(text))
-  }
-
   /// Starts an agent on a brief item with everything the brief knows about it.
   private func workOn(_ item: BriefItem, botID: UUID?) {
     guard !submitting else { return }
@@ -1071,6 +1006,169 @@ struct PersonalHomeView: View {
       submitting = false
     }
   }
+}
+
+/// Isolated Home composer: owns typing, paste attachments, and the native AppKit NSTextView so
+/// keystrokes never re-evaluate WorkspaceView or PersonalHomeView.
+private struct PersonalHomeComposer: View {
+  @Bindable var draftStore: HomeComposerDraft
+  let placeholder: String
+  let cardPalette: OttoPalette
+  let cardColorScheme: ColorScheme
+  let reduceTransparency: Bool
+  let workspacePath: String
+  let conversationTarget: HomeConversationTarget
+  @Binding var provider: AgentProvider
+  @Binding var submitting: Bool
+  let conversationPicker: AnyView
+  let submit: (HomeConversationTarget, AgentProvider, String) async throws -> Void
+
+  @State private var error: String?
+  @State private var pendingPastes: [ChatPastedText] = []
+  @State private var pendingImages: [ChatImageAttachment] = []
+
+  private var composedPrompt: String? {
+    let typed = draftStore.text.trimmingCharacters(in: .whitespacesAndNewlines)
+    return ChatImageAttachmentStore.compose(
+      typed: typed.isEmpty ? nil : typed, pastes: pendingPastes, images: pendingImages)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      if !pendingPastes.isEmpty || !pendingImages.isEmpty {
+        ScrollView(.horizontal) {
+          HStack(spacing: 7) {
+            ForEach(pendingPastes) { paste in
+              ChatPastedTextChip(
+                paste: paste, scale: 1.3, foreground: cardPalette.muted,
+                background: cardPalette.paper.opacity(0.08)
+              ) {
+                pendingPastes.removeAll { $0.id == paste.id }
+              }
+            }
+            ForEach(pendingImages) { image in
+              HStack(spacing: 6) {
+                if let thumbnail = ComposerImageThumbnailCache.image(forPath: image.path) {
+                  Image(nsImage: thumbnail)
+                    .resizable().scaledToFill()
+                    .frame(width: 34, height: 34)
+                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                Text(image.name).font(.ottoDisplay(10)).lineLimit(1)
+                Button {
+                  pendingImages.removeAll { $0.id == image.id }
+                } label: {
+                  Image(systemName: "xmark.circle.fill")
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove \(image.name)")
+              }
+              .foregroundStyle(cardPalette.muted)
+              .padding(7)
+              .background(cardPalette.paper.opacity(0.08), in: RoundedRectangle(cornerRadius: 9))
+            }
+          }
+        }
+        .scrollIndicators(.hidden)
+        .frame(height: 48)
+        .disabled(submitting)
+      }
+      OttoComposerTextView(
+        text: $draftStore.text,
+        placeholder: placeholder,
+        font: NSFont.systemFont(ofSize: 15),
+        textColor: NSColor(cardPalette.paper),
+        placeholderColor: NSColor(cardPalette.muted.opacity(0.75)),
+        tintColor: NSColor(cardPalette.signal),
+        minHeight: 40,
+        maxHeight: 190,
+        isEnabled: !submitting,
+        focusToken: 0,
+        accessibilityLabel: "Home task",
+        onSubmit: send,
+        onPasteImage: { attachImagesFromPasteboard(); return true },
+        onPasteLargeText: { attachTextFromPasteboard(); return true }
+      )
+      HStack(spacing: 8) {
+        conversationPicker
+        Spacer()
+        if conversationTarget == .newSession {
+          Menu {
+            ForEach(
+              [
+                AgentProvider.codex, .claudeCode, .hermes, .kimi, .cursor, .openCode, .pi,
+                .antigravity, .grok,
+              ],
+              id: \.self
+            ) { option in
+              Button(option.rawValue) { provider = option }
+            }
+          } label: {
+            HStack(spacing: 5) {
+              Text(provider.rawValue)
+            }
+          }
+          .menuStyle(.borderlessButton)
+          .fixedSize()
+          .accessibilityLabel("Home agent provider")
+          .disabled(submitting)
+        } else {
+          Text("Saved conversation").lineLimit(1)
+        }
+        Button(action: send) {
+          Group {
+            if submitting {
+              ProgressView().controlSize(.mini)
+            } else {
+              Image(systemName: "arrow.up").font(.system(size: 13, weight: .semibold))
+            }
+          }
+          .frame(width: 30, height: 30)
+          .foregroundStyle(cardPalette.ink)
+          .background(cardPalette.signal, in: RoundedRectangle(cornerRadius: 9))
+        }
+        .buttonStyle(.plain)
+        .disabled(submitting || composedPrompt == nil)
+        .opacity(composedPrompt == nil ? 0.4 : 1)
+        .accessibilityLabel("Start home task")
+        .help(
+          conversationTarget == .newSession ? "Start a new session" : "Send to this conversation")
+      }
+      .font(.ottoDisplay(10))
+      .foregroundStyle(cardPalette.muted)
+      if let error {
+        Text(error).font(.ottoDisplay(11)).foregroundStyle(.orange)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .padding(18)
+    .background(
+      cardPalette.ink.opacity(reduceTransparency ? 1 : 0.94),
+      in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 16, style: .continuous)
+        .strokeBorder(cardPalette.paper.opacity(0.12), lineWidth: 1)
+    )
+    .shadow(color: .black.opacity(0.18), radius: 20, y: 8)
+    .environment(\.colorScheme, cardColorScheme)
+  }
+
+  private func attachImagesFromPasteboard() {
+    error = nil
+    let directory = (workspacePath as NSString).appendingPathComponent(".otto/chat-attachments")
+    do {
+      pendingImages.append(
+        contentsOf: try ChatImageAttachmentStore(directory: directory).paste(from: .general))
+    } catch {
+      self.error = "Couldn’t attach image: \(error.localizedDescription)"
+    }
+  }
+
+  private func attachTextFromPasteboard() {
+    guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else { return }
+    pendingPastes.append(ChatPastedText(text))
+  }
 
   private func send() {
     guard let prompt = composedPrompt, !submitting else { return }
@@ -1081,7 +1179,7 @@ struct PersonalHomeView: View {
     Task {
       do {
         try await submit(target, selectedProvider, prompt)
-        draft = ""
+        draftStore.text = ""
         pendingPastes.removeAll()
         pendingImages.removeAll()
       } catch {

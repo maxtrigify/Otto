@@ -258,6 +258,8 @@ final class OttoSpaceController: ObservableObject {
       ProviderModelCatalogStore.shared.configure(
         accounts: target.services.providerAccounts, projects: target.services.conversationProjects)
       OttoBuddyController.shared.start(services: target.services, store: target.store)
+      NotchIslandController.shared.start(services: target.services, store: target.store)
+      SideAgentDockController.shared.start(services: target.services, store: target.store)
       #if DEBUG
         OttoDevProbe.shared.attach(services: target.services)
       #endif

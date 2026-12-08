@@ -310,6 +310,10 @@ public struct AgentMemoryBootstrap: Codable, Equatable, Sendable {
 /// memory is device-local by default; the packet only ever carries the compact entries, never
 /// whole stores or session history.
 public struct AgentMemoryBootstrapBuilder: Sendable {
+  /// Hard byte cap on always-injected personal + operating memories (mirroring OpenBot's 8 KB
+  /// essential memory budget). Older entries stay in the Brain and are fetched via search.
+  public static let maxAlwaysOnMemoryBytes = 8_192
+
   public let project: String
   public let brainPath: String
   public let projectCharterPath: String?
@@ -343,10 +347,15 @@ public struct AgentMemoryBootstrapBuilder: Sendable {
       layers.append(
         CharterLayer(kind: .project, source: projectCharterPath, text: text))
     }
+    let allPersonal = await personal.entries().filter { $0.confidence == .confirmed }
+    let allOperating = await operating.entries().filter { $0.confidence == .confirmed }
+    let (boundedPersonal, boundedOperating) = Self.budgetMemories(
+      personal: allPersonal, operating: allOperating, maxBytes: Self.maxAlwaysOnMemoryBytes
+    )
     return AgentMemoryBootstrap(
       charter: AgentCharter(layers: layers),
-      personalEntries: await personal.entries().filter { $0.confidence == .confirmed },
-      operatingEntries: await operating.entries().filter { $0.confidence == .confirmed },
+      personalEntries: boundedPersonal,
+      operatingEntries: boundedOperating,
       project: project,
       brainPath: brainPath,
       permissionSummary: permissionSummary,
@@ -356,6 +365,26 @@ public struct AgentMemoryBootstrapBuilder: Sendable {
       skills: skills.isEmpty ? nil : skills,
       connectedEcosystem: connectedEcosystem.isEmpty ? nil : connectedEcosystem
     )
+  }
+
+  static func budgetMemories(
+    personal: [CompactMemoryEntry],
+    operating: [CompactMemoryEntry],
+    maxBytes: Int
+  ) -> ([CompactMemoryEntry], [CompactMemoryEntry]) {
+    var remaining = maxBytes
+    func take(_ entries: [CompactMemoryEntry]) -> [CompactMemoryEntry] {
+      let newestFirst = entries.sorted { $0.lastConfirmedAt > $1.lastConfirmedAt }
+      var kept: [CompactMemoryEntry] = []
+      for entry in newestFirst {
+        let cost = entry.text.utf8.count + entry.id.utf8.count + 24
+        if !kept.isEmpty && cost > remaining { continue }
+        remaining = max(0, remaining - cost)
+        kept.append(entry)
+      }
+      return kept
+    }
+    return (take(personal), take(operating))
   }
 }
 

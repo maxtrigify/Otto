@@ -30,15 +30,16 @@ struct FirstRunSnapshotTests {
       [AgentProviderInfo].self,
       from: Data(
         """
-        [{"provider":"Claude Code","installed":true,"compatibility":"supported"},
-         {"provider":"Codex","installed":true,"compatibility":"supported"},
+        [{"provider":"Codex","installed":true,"version":"0.114.0","compatibility":"unsupported"},
+         {"provider":"Claude Code","installed":true,"version":"2.1.0","compatibility":"supported"},
+         {"provider":"Pi","installed":true,"version":"1.4.0","compatibility":"unsupported"},
          {"provider":"Cursor","installed":false},{"provider":"Grok","installed":false},
          {"provider":"Kimi","installed":false},{"provider":"OpenCode","installed":false},
          {"provider":"Hermes","installed":false}]
         """.utf8))
     let size = CGSize(width: 1280, height: 820)
 
-    for step in 0..<4 {
+    for step in 0..<3 {
       let view = ZStack {
         ThemeBackgroundView(theme: theme, isActive: false, scrimScale: 0.25)
         FirstRunWelcomeView(
@@ -47,6 +48,78 @@ struct FirstRunSnapshotTests {
       .environment(\.ottoPalette, palette)
       try render(view, size: size, to: "\(output)/welcome-\(step).png", light: true)
     }
+
+    let newAgentView = NewAgentCanvasView(services: services, onCancel: {}, onCreated: { _ in })
+      .environment(\.ottoPalette, palette)
+    try render(newAgentView, size: size, to: "\(output)/new-agent.png", light: false)
+
+    let chromePreview = ZStack {
+      Color(red: 0.085, green: 0.088, blue: 0.095)
+      VStack(alignment: .leading, spacing: 24) {
+        HStack(alignment: .top, spacing: 24) {
+          ProviderUsagePopoverView(
+            summary: ProviderUsageSummary(
+              provider: .claudeCode,
+              accountLabel: "max@trigify.io",
+              windows: [
+                ProviderUsageWindow(
+                  id: "weekly", label: "Weekly", remainingFraction: 0.96,
+                  resetsAt: Date().addingTimeInterval(5 * 86400 + 14 * 3600))
+              ]
+            )
+          )
+          .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+          FloatingUpdateToastView.previewCard(
+            title: "Otto update available",
+            detail: "v0.2.21 → v0.2.22"
+          )
+        }
+        SidebarCommunityCardView()
+          .frame(width: 240)
+      }
+      .padding(36)
+    }
+    .environment(\.ottoPalette, palette)
+    try render(chromePreview, size: CGSize(width: 760, height: 420), to: "\(output)/chrome-widgets.png", light: false)
+
+    // Phase 5A: Top-Center Notch Agent Prompt Overlay
+    let notchPreview = ZStack(alignment: .top) {
+      Color(red: 0.08, green: 0.085, blue: 0.095)
+      NotchIslandPromptCardView(
+        prompt: .starter(agentName: "Test", colorHex: "#7C5CFF", accessory: .none),
+        draft: .constant("")
+      )
+      .padding(.top, 14)
+    }
+    .environment(\.ottoPalette, palette)
+    try render(notchPreview, size: CGSize(width: 640, height: 420), to: "\(output)/notch-prompt.png", light: false)
+
+    // Phase 5B: Right-Edge Concave Agent Dock + Floating Mini-Chat Drawer
+    let sampleSeat = SideDockSeat(
+      id: UUID(), name: "Test", colorHex: "#7C5CFF", accessory: .none,
+      isWaiting: true, isWorking: false, unreadCount: 0)
+    let dockState = SideAgentDockState()
+    dockState.seats = [sampleSeat]
+    dockState.openSeatID = sampleSeat.id
+    dockState.messages = [
+      SideDockChatMessage(id: UUID(), isUser: true, text: "Unblock a task")
+    ]
+    dockState.inlineQuestion = SideDockInlineQuestion(
+      prompt: "What are you trying to get done, and what does finished look like?",
+      placeholder: "Type a quick reply…"
+    )
+    let sideDockPreview = ZStack(alignment: .trailing) {
+      Color(red: 0.08, green: 0.085, blue: 0.095)
+      SideAgentDockRootView(
+        state: dockState,
+        onTapSeat: { _ in }, onToggleAddPopover: {}, onPinSeat: { _ in },
+        onUnpinSeat: { _ in }, onOpenSettings: {}, onCloseChat: {},
+        onSendMessage: { _ in }, onAnswerInline: { _ in }, onSkipInline: {}, onOpenInMain: {}
+      )
+    }
+    .environment(\.ottoPalette, palette)
+    try render(sideDockPreview, size: CGSize(width: 540, height: 610), to: "\(output)/side-dock-chat.png", light: false)
 
     // Home after hiring Scout: name in the greeting, the first task in the box, the checklist.
     let defaults = UserDefaults.standard
@@ -66,7 +139,7 @@ struct FirstRunSnapshotTests {
     defaults.set(false, forKey: FirstRunPreferences.gettingStartedDismissed)
     defaults.set(scout.id.uuidString, forKey: FirstRunPreferences.starterBotID)
 
-    for (name, step) in [("home", nil), ("tour-0", 0), ("tour-1", 1), ("tour-4", 4), ("tour-8", 8)]
+    for (name, step) in [("home", nil), ("tour-0", 0), ("tour-1", 1), ("tour-2", 2), ("tour-4", 4)]
       as [(String, Int?)]
     {
       let view = ZStack {

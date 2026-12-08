@@ -319,26 +319,15 @@ public struct HomeTourStep: Identifiable, Sendable, Equatable {
 public enum HomeTourCatalog {
   public static let steps: [HomeTourStep] = [
     HomeTourStep(
-      id: "welcome", kicker: "WELCOME HOME", title: "Want a quick tour?",
-      body: .text([
-        "It takes about a minute and shows you where everything is. You can skip it and replay it any time from the Otto menu."
-      ]), target: nil, action: nil),
-    HomeTourStep(
       id: "ask", kicker: "ASK", title: "Start here",
       body: .text([
-        "Type what you need. The menu on the left picks who answers: a new session, or one of your bots."
+        "Type what you need. Pick a one-off session or any bot you’ve hired, and Otto takes it from there."
       ]), target: .composer, action: nil),
     HomeTourStep(
-      id: "memory", kicker: "MEMORY", title: "Otto remembers you",
+      id: "rail", kicker: "NAVIGATION", title: "Everything lives in the left rail",
       body: .text([
-        "What you tell Otto (your name, how you like things done, decisions you've made) goes into this space's memory, so every agent starts out knowing it.",
-        "Bots also keep their own private memory of their job.",
-      ]), target: .greeting, action: nil),
-    HomeTourStep(
-      id: "spaces", kicker: "SPACES", title: "Work and Personal stay separate",
-      body: .text([
-        "Each space has its own memory, bots, chats, files and theme. Agents in one space can't see another unless you turn that on."
-      ]), target: .spaceSwitcher, action: nil),
+        "Jump between Home, Chats, Activity, Tickets, Automations, Browser, Dashboards, and Docs from one slim rail."
+      ]), target: .surfaceSwitcher, action: nil),
     HomeTourStep(
       id: "kinds", kicker: "CHAT", title: "Sessions, bots and teams",
       body: .comparison([
@@ -351,24 +340,15 @@ public enum HomeTourCatalog {
           meaning: "A few bots in one room. A lead hands out the work and they report back."),
       ]), target: .surfaceSwitcher, action: nil),
     HomeTourStep(
-      id: "automations", kicker: "AUTOMATIONS AND FILES", title: "Work that runs on its own",
+      id: "usageAndDock", kicker: "ALWAYS IN REACH", title: "Usage rings & Side Dock",
       body: .text([
-        "Give any bot a schedule in plain words, like \u{201C}every weekday at 8\u{201D}. Results come back to Home, a document or a dashboard."
-      ]), target: .shortcuts, action: nil),
-    HomeTourStep(
-      id: "workspaces", kicker: "DASHBOARDS AND DOCUMENTS", title: "Where the results live",
-      body: .text([
-        "In Chat's sidebar, Dashboards show numbers and charts that agents keep up to date. Documents holds docs, sheets and slides, and agent edits arrive as suggestions you accept or reject."
-      ]), target: .surfaceSwitcher, action: nil),
-    HomeTourStep(
-      id: "accounts", kicker: "ACCOUNTS", title: "Use the AI accounts you already pay for",
-      body: .text([
-        "In Settings \u{2192} Accounts, sign in with more than one Claude or Codex account, such as work and personal. Choose which one a project or automation uses, and let Otto switch when one reaches its usage limit."
+        "Hover the circular rings at the bottom-left for live Claude, ChatGPT, and Antigravity quota.",
+        "Your pinned bots also float on the Side Dock over every app — right-click the dock anytime to move or hide it.",
       ]), target: nil, action: .openSettings),
     HomeTourStep(
-      id: "checklist", kicker: "YOUR CHECKLIST", title: "You're set",
+      id: "spaces", kicker: "SPACES", title: "Work and Personal stay separate",
       body: .text([
-        "Work through these at your own pace. The first task is already in the box above."
-      ]), target: .gettingStarted, action: nil),
+        "Each space keeps its own memory, bots, chats, files, and theme. Replay this tour anytime from the Otto menu."
+      ]), target: .spaceSwitcher, action: nil),
   ]
 }

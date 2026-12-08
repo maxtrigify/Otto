@@ -292,6 +292,26 @@ struct ProfileSettingsSheet: View {
           }
           .pickerStyle(.segmented)
           Section {
+            TextEditor(
+              text: Binding(
+                get: { binding.wrappedValue.spaceContext ?? "" },
+                set: {
+                  let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                  binding.wrappedValue.spaceContext = trimmed.isEmpty ? nil : $0
+                }
+              )
+            )
+            .font(.body)
+            .frame(minHeight: 72, maxHeight: 110)
+            Text(
+              "Shared automatically with every bot and session in \(binding.wrappedValue.name) (e.g. goals, repo/stack, schedule, tone, or units)."
+            )
+            .font(.caption).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+          } header: {
+            Text("Space context")
+          }
+          Section {
             Toggle("Let agents look into my other spaces", isOn: binding.crossProfileAccess)
             Text(
               "Off by default. When on, agents in \(binding.wrappedValue.name) can search your other spaces' memory, read-only. Agents know this switch exists and will ask you before they need it."

@@ -1,0 +1,206 @@
+import AppKit
+import OttoModels
+import SwiftUI
+
+struct TeamComposerMention: Identifiable, Equatable {
+  let id: String
+  let profileID: UUID?
+  let handle: String
+  let title: String
+}
+
+/// Isolated team-chat composer: owns its own draft, @mention state, and native AppKit NSTextView
+/// so keystrokes never re-evaluate the 6,000-line ChatWorkspaceView.
+struct TeamComposerView: View {
+  @Environment(\.ottoPalette) private var palette
+  let channel: BotChannel
+  let memberProfiles: [AgentProfile]
+  let teamError: String?
+  let teamNotice: String?
+  let onSubmit: (_ text: String, _ prose: String, _ hasMentions: Bool) -> Void
+
+  @State private var draft = ""
+  @State private var mentions: [TeamComposerMention] = []
+  @State private var mentionSelection = 0
+  @State private var focusToken = 0
+
+  private var choices: [TeamComposerMention] {
+    guard let at = draft.lastIndex(of: "@") else { return [] }
+    let fragment = String(draft[draft.index(after: at)...])
+    guard !fragment.contains(where: { $0.isWhitespace }) else { return [] }
+    let needle = fragment.lowercased()
+    let channelMention = TeamComposerMention(
+      id: "channel", profileID: nil, handle: "channel",
+      title: "Everyone in \(channel.name ?? "team")")
+    let members = memberProfiles.map { profile in
+      TeamComposerMention(
+        id: profile.id.uuidString, profileID: profile.id, handle: profile.handle,
+        title: profile.name)
+    }
+    return ([channelMention] + members).filter { choice in
+      !mentions.contains(where: { $0.id == choice.id })
+        && (needle.isEmpty || choice.handle.hasPrefix(needle)
+          || choice.title.lowercased().hasPrefix(needle))
+    }
+  }
+
+  var body: some View {
+    let currentChoices = choices
+    VStack(spacing: 7) {
+      if !currentChoices.isEmpty {
+        VStack(spacing: 0) {
+          ForEach(Array(currentChoices.enumerated()), id: \.element.id) { index, choice in
+            Button {
+              insertMention(choice)
+            } label: {
+              HStack(spacing: 9) {
+                Image(
+                  systemName: choice.profileID == nil ? "person.3.fill" : "person.crop.circle.fill"
+                )
+                .frame(width: 22)
+                VStack(alignment: .leading, spacing: 1) {
+                  Text(choice.title).font(.ottoDisplay(11).weight(.semibold))
+                  Text("@\(choice.handle)").font(.ottoMono(7))
+                }
+                Spacer()
+                if index == mentionSelection {
+                  Text("↵").font(.ottoMono(7, weight: .black))
+                }
+              }
+              .foregroundStyle(index == mentionSelection ? palette.ink : palette.paper)
+              .padding(.horizontal, 10)
+              .frame(height: 40)
+              .background(index == mentionSelection ? palette.signal : Color.clear)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+          }
+        }
+        .background(palette.raised, in: RoundedRectangle(cornerRadius: 11))
+        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.paper.opacity(0.1)))
+        .shadow(color: palette.ink.opacity(0.3), radius: 16, y: 7)
+      }
+      HStack(spacing: 7) {
+        if !mentions.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+              ForEach(mentions) { mention in
+                Button {
+                  mentions.removeAll { $0.id == mention.id }
+                } label: {
+                  mentionChip(mention)
+                }
+                .buttonStyle(.plain)
+                .help("Remove @\(mention.handle)")
+              }
+            }
+          }
+          .fixedSize(horizontal: true, vertical: false)
+        }
+        OttoComposerTextView(
+          text: $draft,
+          placeholder: "Message \(channel.name ?? "team")",
+          font: NSFont.systemFont(ofSize: 12),
+          textColor: NSColor(palette.paper),
+          placeholderColor: NSColor(palette.muted.opacity(0.75)),
+          tintColor: NSColor(palette.signal),
+          minHeight: 20,
+          maxHeight: 140,
+          isEnabled: true,
+          focusToken: focusToken,
+          accessibilityLabel: "Message \(channel.name ?? "team")",
+          onSubmit: { submit(forceSend: false) },
+          onMoveSelection: { delta in
+            moveMentionSelection(delta)
+          }
+        )
+        .onChange(of: draft) { _, text in
+          if mentionSelection != 0 { mentionSelection = 0 }
+          ComposerDrafts.save(text, for: "team:\(channel.id)")
+        }
+        .onChange(of: channel.id, initial: true) { old, new in
+          if old != new { ComposerDrafts.save(draft, for: "team:\(old)") }
+          draft = ComposerDrafts.text(for: "team:\(new)")
+          mentions = []
+        }
+        Button {
+          submit(forceSend: true)
+        } label: {
+          Image(systemName: "arrow.up")
+            .font(.system(size: 9, weight: .bold))
+            .frame(width: 27, height: 27)
+            .foregroundStyle(palette.ink)
+            .background(palette.signal, in: Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mentions.isEmpty)
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 9)
+      .background(palette.raised, in: RoundedRectangle(cornerRadius: 14))
+      .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.paper.opacity(0.1)))
+      if let teamError {
+        Text(teamError)
+          .font(.ottoMono(7))
+          .foregroundStyle(palette.red)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      if let teamNotice {
+        Text(teamNotice)
+          .font(.ottoMono(7, weight: .bold))
+          .foregroundStyle(palette.signal)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
+    }
+    .padding(.horizontal, 16)
+    .padding(.vertical, 12)
+  }
+
+  private func mentionChip(_ mention: TeamComposerMention) -> some View {
+    HStack(spacing: 4) {
+      Image(systemName: mention.profileID == nil ? "person.2.fill" : "at")
+        .font(.system(size: 8, weight: .bold))
+      Text("@\(mention.handle)")
+        .lineLimit(1)
+    }
+    .font(.ottoMono(8, weight: .bold))
+    .foregroundStyle(palette.ink)
+    .padding(.horizontal, 8)
+    .frame(height: 24)
+    .background(palette.signal.opacity(0.92), in: Capsule())
+    .overlay(Capsule().stroke(palette.ink.opacity(0.08), lineWidth: 1))
+  }
+
+  private func insertMention(_ mention: TeamComposerMention) {
+    if let at = draft.lastIndex(of: "@") {
+      draft = String(draft[..<at])
+    }
+    if !mentions.contains(where: { $0.id == mention.id }) { mentions.append(mention) }
+    mentionSelection = 0
+    focusToken += 1
+  }
+
+  private func moveMentionSelection(_ delta: Int) -> Bool {
+    let current = choices
+    guard !current.isEmpty else { return false }
+    mentionSelection = (mentionSelection + delta % current.count + current.count) % current.count
+    return true
+  }
+
+  private func submit(forceSend: Bool) {
+    let currentChoices = choices
+    if !forceSend, !currentChoices.isEmpty {
+      insertMention(currentChoices[min(mentionSelection, currentChoices.count - 1)])
+      return
+    }
+    let prose = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefix = mentions.map { "@\($0.handle)" }.joined(separator: " ")
+    let text = [prefix, prose].filter { !$0.isEmpty }.joined(separator: " ")
+    guard !text.isEmpty else { return }
+    let hasMentions = !mentions.isEmpty
+    draft = ""
+    mentions = []
+    onSubmit(text, prose, hasMentions)
+  }
+}

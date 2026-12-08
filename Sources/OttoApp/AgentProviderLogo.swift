@@ -18,7 +18,7 @@ struct AgentProviderLogo: View {
       } else if let image = ProviderLogoAssets.image(for: provider) {
         Image(nsImage: image)
           .resizable()
-          .renderingMode(provider == .hermes ? .original : .template)
+          .renderingMode(provider == .hermes || provider == .antigravity ? .original : .template)
           .scaledToFit()
       } else {
         Image(systemName: fallbackSymbol)
@@ -69,7 +69,7 @@ private enum ProviderLogoAssets {
   static let kimi = load("kimi")
   static let openCode = load("opencode")
   static let pi = load("pi")
-  static let antigravity = load("antigravity")
+  static let antigravity = load("antigravity", extension: "png", isTemplate: false)
   static let grok = load("grok")
 
   static func image(for provider: AgentProvider?) -> NSImage? {
@@ -102,6 +102,11 @@ private enum ProviderLogoAssets {
       let image = NSImage(contentsOf: url)
     else { return nil }
     image.isTemplate = isTemplate
+    if fileExtension == "png" {
+      // Keep the high-DPI bitmap representation while bounding the intrinsic point size so
+      // AppKit Menu / NSPopUpButton labels never render raster logos at full pixel dimensions.
+      image.size = NSSize(width: 16, height: 16)
+    }
     return image
   }
 }

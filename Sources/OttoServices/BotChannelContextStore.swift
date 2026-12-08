@@ -18,6 +18,7 @@ public final class BotChannelContextStore: ObservableObject {
   private let fileURL: URL
   private let fileManager: FileManager
   private let tokenThreshold: Int
+  private var deferredPersistTask: Task<Void, Never>?
 
   public init(
     workspacePath: String, fileManager: FileManager = .default,
@@ -35,7 +36,11 @@ public final class BotChannelContextStore: ObservableObject {
   }
 
   @discardableResult
-  public func project(channelID: UUID, messages: [BotContextMessage]) throws
+  public func project(
+    channelID: UUID,
+    messages: [BotContextMessage],
+    debouncePersist: Bool = false
+  ) throws
     -> BotChannelContextProjection
   {
     let existing =
@@ -79,7 +84,13 @@ public final class BotChannelContextStore: ObservableObject {
     } else {
       projections.append(projection)
     }
-    try persist()
+    if debouncePersist {
+      scheduleDeferredPersist()
+    } else {
+      deferredPersistTask?.cancel()
+      deferredPersistTask = nil
+      try persist()
+    }
     return projection
   }
 
@@ -92,6 +103,8 @@ public final class BotChannelContextStore: ObservableObject {
     } else {
       projections.append(projection)
     }
+    deferredPersistTask?.cancel()
+    deferredPersistTask = nil
     try persist()
     return projection
   }
@@ -203,6 +216,27 @@ public final class BotChannelContextStore: ObservableObject {
       persistenceError = nil
     } catch {
       persistenceError = "Could not load bot context projections: \(error.localizedDescription)"
+    }
+  }
+
+  private func scheduleDeferredPersist() {
+    deferredPersistTask?.cancel()
+    let snapshot = PersistedBotContextProjections(
+      schemaVersion: Self.currentSchemaVersion, projections: projections)
+    let url = fileURL
+    deferredPersistTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(600))
+      guard !Task.isCancelled else { return }
+      let errorMessage: String? = await Task.detached(priority: .utility) {
+        do {
+          try WorkspaceJSONFile.save(snapshot, to: url, fileManager: .default)
+          return nil
+        } catch {
+          return "Could not save bot context projections: \(error.localizedDescription)"
+        }
+      }.value
+      guard !Task.isCancelled, let self else { return }
+      self.persistenceError = errorMessage
     }
   }
 

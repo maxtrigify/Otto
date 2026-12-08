@@ -84,7 +84,7 @@ struct AgentConversationBody: View {
   /// Called once an insertion has been handled, so a later re-selection cannot paste it again.
   var consumeVoiceInsertion: (UUID) -> Void = { _ in }
 
-  @State private var input = ""
+  @State private var composerDraft = AgentComposerDraft()
   @State private var selectedRunID: UUID?
   @State private var expandedReasoning: Set<UUID> = []
   /// Finished runs start closed; these are the ones the person opened.
@@ -110,12 +110,10 @@ struct AgentConversationBody: View {
   @State private var toastNotice: OttoToastNotice?
   @State private var showingRevertConfirmation = false
   @State private var showingChildRuns = false
+  @State private var isScrolledAwayFromBottom = false
   @State private var composerFocusTask: Task<Void, Never>?
-  @State private var selectedMentionIndex = 0
-  @State private var welcomePointer: CGPoint?
-  @State private var welcomeBlinking = false
+  @State private var welcomeFacePointer = WelcomeFacePointer()
   @Namespace private var surfaceSelection
-  @FocusState private var composerFocused: Bool
 
   typealias PendingChatImage = ChatImageAttachment
 
@@ -300,13 +298,15 @@ struct AgentConversationBody: View {
       // and comes back.
       .onChange(of: node.id, initial: true) { old, new in
         if old != new {
-          ComposerDrafts.save(input, for: ComposerDrafts.agentKey(old))
+          ComposerDrafts.save(composerDraft.text, for: ComposerDrafts.agentKey(old))
           ComposerDrafts.saveAttachments(draftAttachments, for: ComposerDrafts.agentKey(old))
-          input = ""
+          composerDraft.text = ""
           pendingImages.removeAll()
           pendingPastes.removeAll()
         }
-        if input.isEmpty { input = ComposerDrafts.text(for: ComposerDrafts.agentKey(new)) }
+        if composerDraft.text.isEmpty {
+          composerDraft.text = ComposerDrafts.text(for: ComposerDrafts.agentKey(new))
+        }
         if !hasPendingAttachments {
           let saved = ComposerDrafts.attachments(for: ComposerDrafts.agentKey(new))
           pendingImages = saved.imagePaths.map {
@@ -315,15 +315,13 @@ struct AgentConversationBody: View {
           pendingPastes = saved.pastes.map(ChatPastedText.init)
         }
       }
-      .onChange(of: input) { _, text in
-        ComposerDrafts.save(text, for: ComposerDrafts.agentKey(node.id))
-      }
       .onChange(of: voiceInsertion) { _, insertion in
         guard let insertion else { return }
         consumeVoiceInsertion(insertion.id)
         guard acceptsComposerInput else { return }
-        input = input.isEmpty ? insertion.text : input + " " + insertion.text
-        composerFocused = true
+        composerDraft.text =
+          composerDraft.text.isEmpty ? insertion.text : composerDraft.text + " " + insertion.text
+        composerDraft.focusToken += 1
       }
       .onChange(of: draftAttachments) { _, attachments in
         ComposerDrafts.saveAttachments(attachments, for: ComposerDrafts.agentKey(node.id))
@@ -436,14 +434,11 @@ struct AgentConversationBody: View {
     // field editor first responder, so typing still goes nowhere. Re-arm focus just after the
     // dismissal transition; cancelling above prevents a stale agent from stealing it if the user
     // selects another card in the meantime.
-    composerFocused = true
+    composerDraft.focusToken += 1
     composerFocusTask = Task { @MainActor in
       try? await Task.sleep(for: .milliseconds(180))
       guard !Task.isCancelled else { return }
-      composerFocused = false
-      await Task.yield()
-      guard !Task.isCancelled else { return }
-      composerFocused = true
+      composerDraft.focusToken += 1
     }
   }
 
@@ -638,6 +633,35 @@ struct AgentConversationBody: View {
       // The transcript no longer hides that there is more above: a quiet overlay thumb and an
       // edge fade say so without the grey system bar.
       .ottoScrollChrome(fade: 28)
+      .onScrollGeometryChange(for: Bool.self) { geometry in
+        let overflow = max(0, geometry.contentSize.height - geometry.containerSize.height)
+        let offset = geometry.contentOffset.y + geometry.contentInsets.top
+        return (overflow - offset) > 120
+      } action: { _, away in
+        if isScrolledAwayFromBottom != away { isScrolledAwayFromBottom = away }
+      }
+      .overlay(alignment: .bottom) {
+        if isScrolledAwayFromBottom {
+          Button {
+            withAnimation(motion.enter(.moderate)) {
+              proxy.scrollTo("conversation-end", anchor: .bottom)
+            }
+          } label: {
+            Image(systemName: "arrow.down")
+              .font(.system(size: max(9, 10 * scale), weight: .semibold))
+              .foregroundStyle(palette.paper)
+              .frame(width: 30 * scale, height: 30 * scale)
+              .background(palette.raised.opacity(0.94), in: Circle())
+              .overlay(Circle().stroke(palette.paper.opacity(0.14), lineWidth: 1))
+              .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+          }
+          .buttonStyle(.plain)
+          .padding(.bottom, 12 * scale)
+          .transition(.opacity.combined(with: .scale(scale: 0.9)))
+          .help("Jump to latest")
+          .accessibilityLabel("Jump to latest message")
+        }
+      }
       .background(
         LinearGradient(
           colors: [palette.conversationTop, palette.conversationBottom],
@@ -701,12 +725,11 @@ struct AgentConversationBody: View {
       .contentShape(Rectangle())
       .onContinuousHover(coordinateSpace: .local) { phase in
         switch phase {
-        case .active(let location): welcomePointer = location
-        case .ended: welcomePointer = nil
+        case .active(let location): welcomeFacePointer.location = location
+        case .ended: welcomeFacePointer.location = nil
         }
       }
     }
-    .task(id: node.id) { await runWelcomeBlinks() }
   }
 
   /// The welcome is designed for a pane of roughly 820×640; larger panes enlarge it (up to
@@ -724,10 +747,11 @@ struct AgentConversationBody: View {
         let face = 42 * scale
         // Otto looks toward the pointer; his centre sits a little above the composer.
         let center = CGPoint(x: size.width / 2, y: size.height * 0.5 - 120 * scale)
-        OttoFace(
+        WelcomeOttoFaceView(
+          pointer: welcomeFacePointer,
+          center: center,
           size: face,
-          look: welcomeLook(from: center),
-          blinking: welcomeBlinking
+          nodeID: node.id
         )
         .padding(.bottom, 14 * scale)
       }
@@ -748,8 +772,8 @@ struct AgentConversationBody: View {
         WelcomeChipFlow(spacing: 0) {
           ForEach(Array(welcomeSuggestions.enumerated()), id: \.element.id) { index, suggestion in
             WelcomeLink(label: suggestion.label, leadingDot: index > 0, scale: scale) {
-              input = suggestion.seed
-              composerFocused = true
+              composerDraft.text = suggestion.seed
+              composerDraft.focusToken += 1
             }
           }
         }
@@ -777,34 +801,16 @@ struct AgentConversationBody: View {
           WelcomeCrewFace(
             profile: profile, appearance: mentionAppearance(profile.id), scale: scale
           ) {
-            input = "@\(profile.handle) "
-            composerFocused = true
+            composerDraft.text = "@\(profile.handle) "
+            composerDraft.focusToken += 1
           }
         }
       }
     }
   }
 
-  private func welcomeLook(from center: CGPoint) -> CGSize {
-    guard let pointer = welcomePointer else { return .zero }
-    let dx = pointer.x - center.x
-    let dy = pointer.y - center.y
-    let distance = max(1, (dx * dx + dy * dy).squareRoot())
-    let reach = min(1, distance / 240)
-    return CGSize(width: dx / distance * reach, height: dy / distance * reach)
-  }
-
-  /// Otto blinks every few seconds; skipped under Reduce Motion.
-  private func runWelcomeBlinks() async {
-    guard !reduceMotion else { return }
-    while !Task.isCancelled {
-      try? await Task.sleep(for: .seconds(Double.random(in: 3.5...6)))
-      guard !Task.isCancelled else { return }
-      welcomeBlinking = true
-      try? await Task.sleep(for: .milliseconds(140))
-      welcomeBlinking = false
-    }
-  }
+  // Welcome face pointer and blink state live in WelcomeOttoFaceView so pointer motion
+  // never re-evaluates AgentConversationBody.
 
   /// Summary of what the completed turn changed on disk — the reviewable receipt of the run.
   /// A compact header states the scale ("Edited 7 files · +259 −60"), the first few files show
@@ -2315,7 +2321,7 @@ struct AgentConversationBody: View {
           }
           ForEach(pendingImages) { image in
             HStack(spacing: 5 * scale) {
-              if let thumbnail = NSImage(contentsOfFile: image.path) {
+              if let thumbnail = ComposerImageThumbnailCache.image(forPath: image.path) {
                 Image(nsImage: thumbnail)
                   .resizable()
                   .scaledToFill()
@@ -2370,126 +2376,23 @@ struct AgentConversationBody: View {
         .padding(.top, 7 * scale)
         .accessibilityLabel("Image attachment failed: \(attachmentError)")
       }
-      // Center-aligned like the design's composer row: the vertical-axis text field carries
-      // extra bottom inset, so bottom-anchoring the icons made a single line sit visibly
-      // off-center in the field.
-      if !mentionSuggestions.isEmpty {
-        mentionPicker
-          .padding(.horizontal, 14 * scale)
-          .padding(.top, 8 * scale)
-      }
-      HStack(alignment: .center, spacing: 8 * scale) {
-        Button(action: pickImages) {
-          Image(systemName: "paperclip")
-            .font(.system(size: max(8, 9 * scale), weight: .medium))
-            .frame(width: 20 * scale, height: 24 * scale)
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(palette.muted)
-        .disabled(!acceptsComposerInput)
-        .help("Attach images (or paste them directly)")
-        .accessibilityLabel("Attach images")
-        TextField(inputPrompt, text: $input, axis: .vertical)
-          .textFieldStyle(.plain)
-          .font(.ottoDisplay(max(9, 11 * scale)))
-          .foregroundStyle(palette.paper)
-          .lineLimit(1...)
-          .composerScroll(maxHeight: 170 * scale)
-          .submitLabel(.send)
-          .focused($composerFocused)
-          .onSubmit(submitOrInsertMention)
-          .onKeyPress(.upArrow) {
-            moveMentionSelection(-1)
-          }
-          .onKeyPress(.downArrow) {
-            moveMentionSelection(1)
-          }
-          .onChange(of: input) { _, _ in selectedMentionIndex = 0 }
-          .disabled(!acceptsComposerInput)
-          .accessibilityLabel(inputPrompt)
-          .accessibilityHint("Press Return to send or Shift-Return for a new line")
-          // SwiftUI's field editor consumes Command-V and treats every Return variant as submit.
-          // Observe the key event first so image paste and Shift-Return get native chat behavior.
-          .background {
-            ChatComposerKeyMonitor(
-              isEnabled: composerFocused && acceptsComposerInput,
-              onPasteImage: attachImagesFromPasteboard,
-              onPasteLargeText: attachTextFromPasteboard
-            )
-          }
-        if isWorking {
-          if inputIsOttoCommand {
-            Button(action: submit) {
-              Image(systemName: "arrow.up")
-                .font(.system(size: max(7, 8 * scale), weight: .bold))
-                .frame(width: 24 * scale, height: 24 * scale)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(canSubmit ? palette.ink : palette.muted)
-            .background(canSubmit ? palette.signal : palette.raised, in: Circle())
-            .disabled(!canSubmit)
-            .help("Run Otto command")
-          }
-          if !inputIsOttoCommand {
-            Button(action: submit) {
-              Label("Add to queue", systemImage: "text.badge.plus")
-                .font(.system(size: max(10, 11 * scale), weight: .medium))
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(canSubmit ? palette.signal : palette.muted)
-            .disabled(!canSubmit)
-            .help("Send after the current run finishes (Return)")
-          }
-          Button(action: interrupt) {
-            Image(systemName: "stop.fill")
-              .font(.system(size: max(6, 7 * scale), weight: .bold))
-              .frame(width: 24 * scale, height: 24 * scale)
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(palette.ink)
-          .background(palette.amber, in: Circle())
-          .help("Stop current run and pause queued messages")
-        } else {
-          Button(action: submit) {
-            Image(systemName: "arrow.up")
-              .font(.system(size: max(7, 8 * scale), weight: .bold))
-              .frame(width: 24 * scale, height: 24 * scale)
-          }
-          .buttonStyle(.plain)
-          .foregroundStyle(canSubmit ? palette.ink : palette.muted)
-          .background(canSubmit ? palette.signal : palette.raised, in: Circle())
-          .disabled(!canSubmit)
-          .help("Send prompt")
-        }
-      }
-      .padding(.horizontal, 11 * scale)
-      .padding(.vertical, 9 * scale)
-      .contentShape(RoundedRectangle(cornerRadius: 12 * scale))
-      .onTapGesture {
-        guard acceptsComposerInput else { return }
-        composerFocused = true
-      }
-      .padding(.vertical, centered ? 5 * scale : 0)
-      .background(
-        palette.raised.opacity(centered ? 0.96 : 0.92),
-        in: RoundedRectangle(cornerRadius: (centered ? 15 : 12) * scale)
+      AgentComposerInputRow(
+        draft: composerDraft,
+        nodeID: node.id,
+        inputPrompt: inputPrompt,
+        scale: scale,
+        centered: centered,
+        isWorking: isWorking,
+        acceptsComposerInput: acceptsComposerInput,
+        hasPendingAttachments: hasPendingAttachments,
+        estimatedContextTokens: estimatedTranscriptTokens,
+        mentionProfiles: mentionProfiles,
+        pickImages: pickImages,
+        attachImagesFromPasteboard: attachImagesFromPasteboard,
+        attachTextFromPasteboard: attachTextFromPasteboard,
+        submitText: { submit(rawInput: $0) },
+        interrupt: interrupt
       )
-      .overlay {
-        if centered {
-          RoundedRectangle(cornerRadius: 15 * scale)
-            .stroke(palette.paper.opacity(composerFocused ? 0.16 : 0.07), lineWidth: 1)
-        } else {
-          RoundedRectangle(cornerRadius: 12 * scale)
-            .stroke(
-              composerFocused ? palette.signal.opacity(0.7) : palette.paper.opacity(0.08),
-              lineWidth: 1
-            )
-        }
-      }
-      .shadow(color: .black.opacity(centered ? 0.22 : 0), radius: 16, y: 8)
-      .padding(.horizontal, centered ? 0 : 10 * scale)
-      .padding(.top, 9 * scale)
-      .background(centered ? Color.clear : palette.paneSurface)
       composerStatusRow(centered: centered, zoom: zoom)
     }
   }
@@ -2838,112 +2741,6 @@ struct AgentConversationBody: View {
     }
   }
 
-  private var mentionSuggestions: [AgentProfile] {
-    guard let at = input.lastIndex(of: "@") else { return [] }
-    let fragment = String(input[input.index(after: at)...])
-    if fragment.contains(where: { $0.isWhitespace }) { return [] }
-    let needle = fragment.lowercased()
-    return mentionProfiles.filter { profile in
-      needle.isEmpty
-        || profile.handle.hasPrefix(needle)
-        || profile.name.lowercased().hasPrefix(needle)
-    }.prefix(6).map { $0 }
-  }
-
-  private var mentionPicker: some View {
-    VStack(spacing: 0) {
-      ForEach(Array(mentionSuggestions.enumerated()), id: \.element.id) { index, profile in
-        Button {
-          insertMention(profile)
-        } label: {
-          HStack(spacing: 9 * scale) {
-            ZStack {
-              Circle().fill(
-                index == selectedMentionIndex ? palette.ink.opacity(0.12) : palette.raised)
-              Text(String(profile.name.prefix(1)).uppercased())
-                .font(.ottoLabel(max(6.5, 7.5 * scale), weight: .black))
-            }
-            .frame(width: 24 * scale, height: 24 * scale)
-            VStack(alignment: .leading, spacing: 1 * scale) {
-              Text(profile.name)
-                .font(.ottoDisplay(max(8, 10 * scale)).weight(.semibold))
-              HStack(spacing: 5 * scale) {
-                Text("@\(profile.handle)")
-                if let jobTitle = profile.jobTitle, !jobTitle.isEmpty {
-                  Text("· \(jobTitle)")
-                }
-              }
-              .font(.ottoLabel(max(5.5, 6.5 * scale)))
-              .foregroundStyle(
-                index == selectedMentionIndex ? palette.ink.opacity(0.64) : palette.muted)
-            }
-            Spacer(minLength: 8 * scale)
-            if index == selectedMentionIndex {
-              Text("↵")
-                .font(.ottoMono(max(6, 7 * scale), weight: .black))
-                .foregroundStyle(palette.ink.opacity(0.58))
-            }
-          }
-          .foregroundStyle(index == selectedMentionIndex ? palette.ink : palette.paper)
-          .padding(.horizontal, 9 * scale)
-          .frame(height: 38 * scale)
-          .background(index == selectedMentionIndex ? palette.signal : Color.clear)
-          .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("Mention \(profile.name), @\(profile.handle)")
-        if index < mentionSuggestions.count - 1 {
-          Rectangle().fill(palette.paper.opacity(0.06)).frame(height: 1)
-        }
-      }
-      HStack(spacing: 5 * scale) {
-        Text("↑↓")
-        Text("choose")
-        Text("·")
-        Text("↵")
-        Text("insert")
-        Spacer()
-      }
-      .font(.ottoLabel(max(5.5, 6.5 * scale), weight: .bold))
-      .foregroundStyle(palette.muted)
-      .padding(.horizontal, 10 * scale)
-      .frame(height: 24 * scale)
-      .background(palette.ink.opacity(0.22))
-    }
-    .background(palette.raised, in: RoundedRectangle(cornerRadius: 10 * scale))
-    .clipShape(RoundedRectangle(cornerRadius: 10 * scale))
-    .overlay(
-      RoundedRectangle(cornerRadius: 10 * scale)
-        .stroke(palette.paper.opacity(0.1), lineWidth: 1)
-    )
-    .shadow(color: palette.ink.opacity(0.28), radius: 14 * scale, y: 6 * scale)
-  }
-
-  private func insertMention(_ profile: AgentProfile) {
-    if let at = input.lastIndex(of: "@") {
-      input = String(input[..<at]) + "@\(profile.handle) "
-    } else {
-      input += "@\(profile.handle) "
-    }
-  }
-
-  private func moveMentionSelection(_ delta: Int) -> KeyPress.Result {
-    let count = mentionSuggestions.count
-    guard count > 0 else { return .ignored }
-    selectedMentionIndex = MentionPickerPolicy.movedIndex(
-      from: selectedMentionIndex, delta: delta, count: count)
-    return .handled
-  }
-
-  private func submitOrInsertMention() {
-    let suggestions = mentionSuggestions
-    if !suggestions.isEmpty {
-      insertMention(suggestions[min(selectedMentionIndex, suggestions.count - 1)])
-      return
-    }
-    submit()
-  }
-
   private var inputPrompt: String {
     if isAwaitingSignIn { return "Finish signing in above, then message \(providerName)…" }
     if isAwaitingChoice { return "Pick an option above, or type your own answer…" }
@@ -2956,42 +2753,40 @@ struct AgentConversationBody: View {
     }
   }
 
-  private var canSubmit: Bool {
-    (acceptsPrompt || isWorking)
-      && (PromptSubmission.verbatimText(from: input) != nil || hasPendingAttachments)
-  }
-
-  private var inputIsOttoCommand: Bool {
-    !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && AgentSlashCommandParser.isCommand(input)
-  }
-
   private var acceptsComposerInput: Bool {
     acceptsPrompt || isWorking
   }
 
-  private func submit() {
+  private var estimatedTranscriptTokens: Int {
+    let chars = transcript.reduce(0) { $0 + $1.text.count }
+    return chars / 4
+  }
+
+  private func submit(rawInput: String) {
     guard acceptsPrompt || isWorking else { return }
+    let isOttoCommand =
+      !rawInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && AgentSlashCommandParser.isCommand(rawInput)
     let typed = ChatPastedText.compose(
-      typed: PromptSubmission.verbatimText(from: input), pastes: pendingPastes)
+      typed: PromptSubmission.verbatimText(from: rawInput), pastes: pendingPastes)
     guard typed != nil || !pendingImages.isEmpty else { return }
     // A pending question owns the composer: typed text answers it through the choice channel
     // (parked ask_user call or the provider's clarify bridge), never as a fresh prompt.
-    if isAwaitingChoice, let typed, !inputIsOttoCommand {
+    if isAwaitingChoice, let typed, !isOttoCommand {
       answerChoice(typed)
-      input = ""
+      composerDraft.text = ""
       pendingPastes.removeAll()
       return
     }
     let base = typed ?? "Please look at the attached image\(pendingImages.count == 1 ? "" : "s")."
     let text = Self.promptText(base, referencing: pendingImages.map(\.path))
     let isInput = snapshot?.state == .waitingPermission || snapshot?.state == .waitingUser
-    if isWorking && !inputIsOttoCommand {
+    if isWorking && !isOttoCommand {
       messageQueue.enqueue(agentID: node.id, text: text)
     } else {
       send(text, isInput)
     }
-    input = ""
+    composerDraft.text = ""
     pendingImages.removeAll()
     pendingPastes.removeAll()
   }

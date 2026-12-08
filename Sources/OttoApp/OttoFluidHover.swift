@@ -112,9 +112,14 @@ struct OttoFluidHover<Content: View>: View {
   let selected: AnyHashable?
   let content: () -> Content
 
+  private final class PointerBox {
+    var location: CGPoint?
+  }
+
   @State private var items: [OttoFluidHoverItem] = []
   @State private var hovered: AnyHashable? = nil
-  @State private var pointer: CGPoint? = nil
+  @State private var isPointerInside = false
+  @State private var pointerBox = PointerBox()
   @State private var space = "otto-fluid-hover-\(UUID().uuidString)"
 
   /// Hover only: the fill follows the pointer and leaves with it.
@@ -170,7 +175,7 @@ struct OttoFluidHover<Content: View>: View {
   private var hoverRect: CGRect? {
     // A keyboard-driven highlight stays visible without a pointer; a hover-only one leaves
     // with it.
-    guard highlight != nil || pointer != nil else { return nil }
+    guard highlight != nil || isPointerInside else { return nil }
     return rect(for: currentHighlight)
   }
 
@@ -182,17 +187,19 @@ struct OttoFluidHover<Content: View>: View {
       .coordinateSpace(name: space)
       .background(alignment: .topLeading) { fills }
       .onPreferenceChange(OttoFluidHoverItemsKey.self) { next in
-        items = next
-        if let pointer { pick(at: pointer) }
+        if items != next { items = next }
+        if let location = pointerBox.location { pick(at: location) }
       }
       .onContinuousHover(coordinateSpace: .local) { phase in
         switch phase {
         case .active(let location):
-          pointer = location
+          pointerBox.location = location
+          if !isPointerInside { isPointerInside = true }
           pick(at: location)
         case .ended:
-          pointer = nil
-          hovered = nil
+          pointerBox.location = nil
+          if isPointerInside { isPointerInside = false }
+          if hovered != nil { hovered = nil }
         }
       }
   }

@@ -98,15 +98,27 @@ extension ApplicationServices {
     let team = ceoReports()
     let rows =
       team.isEmpty
-      ? "- Nobody reports to you yet. Tell the person, and do small jobs yourself."
+      ? "- Nobody reports to you yet. Tell the person, do small jobs yourself, or hire a specialist with bot.create."
       : team.map { bot in
-        let job = (bot.jobTitle ?? bot.role).trimmingCharacters(in: .whitespacesAndNewlines)
-        return "- \(bot.name)\(job.isEmpty ? "" : ": \(job)")"
+        let role = bot.role.trimmingCharacters(in: .whitespacesAndNewlines)
+        let job = (bot.jobTitle ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let folder = sidebarSections.sectionID(forBot: bot.id)
+          .flatMap { sidebarSections.section(id: $0)?.name }
+        var meta: [String] = ["@\(bot.handle)"]
+        if !role.isEmpty { meta.append("role: \(role)") }
+        if let folder { meta.append("folder: \(folder)") }
+        let modelTag = bot.model.map { "\(bot.provider.rawValue)/\($0)" } ?? bot.provider.rawValue
+        meta.append(modelTag)
+        let summary = job.isEmpty ? "" : ": \(job)"
+        return "- \(bot.name)\(summary) (\(meta.joined(separator: ", ")))"
       }.joined(separator: "\n")
     return """
       ## You are this workspace's CEO
       The person has made you the manager of their bots. Your job is to get work done through \
-      your team with Otto tickets, not to do it yourself.
+      your team with Otto tickets or direct bot messages, not to do specialist work yourself.
+      - You can hire new specialists (`bot.create`), update a bot's model/role/instructions (`bot.update_profile`), \
+      archive unneeded bots (`bot.archive`), and organize bots into sidebar folders (`bot.create_section`, `bot.assign_section`). \
+      Call `bot.list` anytime you want live status and roles.
       - When the person gives you a goal, in chat or as a ticket, first make sure it is a \
       ticket you own: if it arrived in chat, call ticket.create with yourself as assignee.
       - Split it into parts with ticket.create (parent = your ticket) and give each part to \
@@ -124,8 +136,8 @@ extension ApplicationServices {
       your own ticket back with ticket.complete. The person reviews it.
       \(Self.ceoRuleLines(ceo.rules))
       - Never poll and never wait in a loop. After handing out work, end your turn.
-      You cannot hire new bots yet. If the work needs a bot you do not have, say so in your \
-      result or block the ticket with what is missing.
+      If the work needs a specialist bot you do not have, you can hire one with `bot.create` \
+      (or ask the person first if unsure).
 
       Your team (you may only give tickets to these bots):
       \(rows)

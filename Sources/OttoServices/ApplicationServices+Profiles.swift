@@ -90,18 +90,32 @@ extension ApplicationServices {
 
   public var currentProfile: OttoProfile? { profiles?.profile(workspacePath: workspacePath) }
 
-  /// Told to every agent so it knows which profile it is in and what it may reach.
+  /// Told to every agent so it knows which profile it is in, its shared space context, and what
+  /// other spaces it may reach.
   var profileBootstrapText: String? {
-    guard let profiles, let current = currentProfile, profiles.profiles.count > 1 else {
-      return nil
+    guard let profiles, let current = currentProfile else { return nil }
+    let trimmedContext = current.spaceContext?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let hasSpaceContext = trimmedContext?.isEmpty == false
+    let hasMultipleSpaces = profiles.profiles.count > 1
+    guard hasMultipleSpaces || hasSpaceContext else { return nil }
+
+    var parts: [String] = []
+    if hasMultipleSpaces {
+      let others = profiles.profiles.filter { $0.id != current.id }.map(\.name)
+      let access =
+        current.crossProfileAccess
+        ? "Cross-space access is on: use profile.search for read-only lookups in \(others.joined(separator: ", ")). Never copy another space's data into this one unless the user asks."
+        : "Cross-space access is off by default. You cannot see \(others.joined(separator: ", ")). If a request needs them, tell the user they can turn on \"Let agents look into my other spaces\" in Space settings; then use profile.search."
+      parts.append(
+        "You are working in the user's \(current.name) space. Its memory, bots, chats and files are separate from their other spaces.\n\(access)"
+      )
+    } else {
+      parts.append("You are working in the user's \(current.name) space.")
     }
-    let others = profiles.profiles.filter { $0.id != current.id }.map(\.name)
-    let access =
-      current.crossProfileAccess
-      ? "Cross-space access is on: use profile.search for read-only lookups in \(others.joined(separator: ", ")). Never copy another space's data into this one unless the user asks."
-      : "Cross-space access is off by default. You cannot see \(others.joined(separator: ", ")). If a request needs them, tell the user they can turn on \"Let agents look into my other spaces\" in Space settings; then use profile.search."
-    return
-      "You are working in the user's \(current.name) space. Its memory, bots, chats and files are separate from their other spaces.\n\(access)"
+    if let trimmedContext, !trimmedContext.isEmpty {
+      parts.append("Space context (shared by all agents in \(current.name)):\n\(trimmedContext)")
+    }
+    return parts.joined(separator: "\n\n")
   }
 
   func registerProfileTools() async throws {
