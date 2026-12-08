@@ -100,6 +100,15 @@ signing_identity() {
   local identity
   identity=$(
     /usr/bin/security find-identity -v -p codesigning 2>/dev/null \
+      | /usr/bin/sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' \
+      | /usr/bin/head -n 1
+  )
+  if [[ -n $identity ]]; then
+    print -r -- "$identity"
+    return
+  fi
+  identity=$(
+    /usr/bin/security find-identity -v -p codesigning 2>/dev/null \
       | /usr/bin/sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' \
       | /usr/bin/head -n 1
   )

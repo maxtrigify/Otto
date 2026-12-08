@@ -1135,6 +1135,27 @@ struct AgentConversationBody: View {
     } else {
       switch (entry.role, entry.kind) {
       case (.user, _):
+        if let routineTitle = Self.routineTriggerTitle(from: entry.text) {
+          HStack(spacing: 8 * scale) {
+            Rectangle().fill(palette.paper.opacity(0.08)).frame(height: 1)
+            HStack(spacing: 5 * scale) {
+              Image(systemName: "clock")
+                .font(.system(size: max(8.5, 9.5 * scale), weight: .medium))
+              Text("Routine ran: \(routineTitle)")
+                .font(.ottoDisplay(max(9, 10.5 * scale)).weight(.medium))
+                .lineLimit(1)
+              Text("· \(entry.createdAt.formatted(date: .omitted, time: .shortened))")
+                .font(.ottoDisplay(max(8.5, 10 * scale)))
+                .foregroundStyle(palette.muted.opacity(0.75))
+            }
+            .foregroundStyle(palette.muted)
+            .padding(.horizontal, 10 * scale)
+            .padding(.vertical, 4 * scale)
+            .background(palette.paper.opacity(0.05), in: Capsule())
+            Rectangle().fill(palette.paper.opacity(0.08)).frame(height: 1)
+          }
+          .padding(.vertical, 4 * scale)
+        } else {
         let prompt = ChatPromptContent(entry.text)
         HStack {
           Spacer(minLength: 40 * scale)
@@ -1197,6 +1218,7 @@ struct AgentConversationBody: View {
         .onHover { hovering in
           hoveredMessageID =
             hovering ? entry.id : (hoveredMessageID == entry.id ? nil : hoveredMessageID)
+        }
         }
 
       case (.assistant, .reasoning):
@@ -2755,6 +2777,15 @@ struct AgentConversationBody: View {
 
   private var acceptsComposerInput: Bool {
     acceptsPrompt || isWorking
+  }
+
+  private static func routineTriggerTitle(from text: String) -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard trimmed.hasPrefix("[Routine \"") else { return nil }
+    let afterPrefix = trimmed.dropFirst("[Routine \"".count)
+    guard let endQuote = afterPrefix.firstIndex(of: "\"") else { return "Scheduled routine" }
+    let name = String(afterPrefix[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+    return name.isEmpty ? "Scheduled routine" : name
   }
 
   private var estimatedTranscriptTokens: Int {
