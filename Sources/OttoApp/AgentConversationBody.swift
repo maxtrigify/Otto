@@ -582,7 +582,10 @@ struct AgentConversationBody: View {
               .buttonStyle(.plain)
               .accessibilityLabel("Show earlier conversation items")
             }
+            let activeStreamingEntryID = isWorking ? transcript.last?.id : nil
             ForEach(rows[range]) { row in
+              let isRowStreaming =
+                row.thinkingEntries.isEmpty && row.entry.id == activeStreamingEntryID
               StableTranscriptRow(
                 entry: row.entry,
                 groupedEntries: row.thinkingEntries,
@@ -592,13 +595,13 @@ struct AgentConversationBody: View {
                 isExpanded: row.thinkingEntries.isEmpty
                   ? expandedReasoning.contains(row.id)
                   : finishedGroups.isExpanded(row.id),
-                isStreaming: isWorking,
+                isStreaming: isRowStreaming,
                 isHovered: hoveredMessageID == row.id,
                 provider: snapshot?.provider,
                 scale: scale,
                 palette: palette
               ) {
-                transcriptRow(row)
+                transcriptRow(row, isStreaming: isRowStreaming)
               }
               .equatable()
               .id(row.id)
@@ -1126,7 +1129,7 @@ struct AgentConversationBody: View {
   }
 
   @ViewBuilder
-  private func transcriptRow(_ row: TranscriptRowModel) -> some View {
+  private func transcriptRow(_ row: TranscriptRowModel, isStreaming: Bool) -> some View {
     let entry = row.entry
     if !row.thinkingEntries.isEmpty {
       completedThinkingSteps(
@@ -1238,7 +1241,7 @@ struct AgentConversationBody: View {
                 .foregroundStyle(palette.muted)
             }
           }
-          assistantBody(entry)
+          assistantBody(entry, isStreaming: isStreaming)
           HStack(spacing: 9 * scale) {
             // The turn's time and tokens appear on hover with the actions, in the same row.
             if let stats = entry.turnStats {
@@ -1291,18 +1294,17 @@ struct AgentConversationBody: View {
 
   /// Keep the explanatory visual visible; detail opens beside the selected response.
   @ViewBuilder
-  private func assistantBody(_ entry: AgentTranscriptEntry) -> some View {
-    let response = AssistantResponsePresentation(entry.text)
-    let streaming = isWorking && entry.id == transcript.last?.id
+  private func assistantBody(_ entry: AgentTranscriptEntry, isStreaming: Bool) -> some View {
+    let response = isStreaming ? nil : AssistantResponsePresentation(entry.text)
     VStack(alignment: .leading, spacing: 10 * scale) {
       MarkdownMessageView(
-        text: response.fullText, scale: scale, palette: palette,
+        text: response?.fullText ?? entry.text, scale: scale, palette: palette,
         assetDirectory: URL(fileURLWithPath: resolvedFilePath(".")),
-        presentedBlocks: streaming ? nil : response.preview,
+        presentedBlocks: response?.preview,
         resultScope: entry.id.uuidString
       )
       .equatable()
-      if !streaming, response.hasVisual || response.hasDetails {
+      if let response, response.hasVisual || response.hasDetails {
         HStack(spacing: 16 * scale) {
           if response.hasVisual {
             Button {

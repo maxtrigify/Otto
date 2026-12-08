@@ -911,6 +911,39 @@ public actor AgentSupervisor {
     eventContinuation.yield(.transcriptChanged(agentID: agentID))
   }
 
+  /// Prepends Otto-persisted transcript entries (preserving timestamps and turn stats) ahead of
+  /// any live entries recorded since wake-up, bounded to the normal 200-entry window.
+  public func restoreTranscriptEntries(
+    agentID: UUID,
+    entries: [AgentTranscriptEntry]
+  ) throws {
+    guard !entries.isEmpty else { return }
+    guard var agent = agents[agentID] else { throw RuntimeError.agentNotFound(agentID) }
+    let liveEntries = agent.snapshot.transcript
+    var combined = Array(entries.suffix(200))
+    for entry in liveEntries {
+      if let last = combined.last,
+        last.role == entry.role, last.kind == entry.kind, last.text == entry.text
+      {
+        continue
+      }
+      combined.append(entry)
+    }
+    if combined.count > 200 {
+      combined.removeFirst(combined.count - 200)
+    }
+    agent.snapshot.transcript = combined
+    if agent.snapshot.lastPrompt == nil {
+      agent.snapshot.lastPrompt = combined.last(where: { $0.role == .user })?.text
+    }
+    if agent.snapshot.result == nil {
+      agent.snapshot.result = combined.last(where: { $0.role == .assistant && $0.kind == .text })?.text
+    }
+    agents[agentID] = agent
+    refreshDelegatingParent(agentID)
+    eventContinuation.yield(.transcriptChanged(agentID: agentID))
+  }
+
   // Ink-based provider TUIs treat text that arrives in one chunk with its trailing return as a
   // paste: the text lands in the editor and the return is swallowed, so the prompt is painted
   // but never submitted. Deliver the return as its own keypress once the paste has settled.
@@ -1308,6 +1341,29 @@ public actor AgentSupervisor {
   /// Whether the agent has a question awaiting a user answer.
   public func hasPendingChoice(agentID: UUID) -> Bool {
     !(pendingChoices[agentID] ?? []).isEmpty
+  }
+
+  /// Resolves a pending `agent.ask_user` choice card from text or a 1-based option number ("1",
+  /// "2", …). Returns `true` if a pending choice was answered, or `false` if none was parked.
+  public func resolvePendingChoiceInput(agentID: UUID, text: String) throws -> Bool {
+    guard hasPendingChoice(agentID: agentID) else { return false }
+    try resolveChoice(agentID: agentID, answer: resolvedPendingChoiceAnswer(text, for: agentID))
+    return true
+  }
+
+  /// Maps a 1-based numbered reply ("1", "2", …) to the corresponding option on the oldest pending
+  /// choice card; any other text is passed through as a direct or custom answer.
+  private func resolvedPendingChoiceAnswer(_ text: String, for agentID: UUID) -> String {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let choices = pendingChoices[agentID]?.first?.prompt.choices,
+      !choices.isEmpty,
+      let number = Int(trimmed),
+      number >= 1,
+      number <= choices.count
+    {
+      return choices[number - 1]
+    }
+    return trimmed
   }
 
   /// A dying or replaced process can never receive an answer; parked ask_user calls resolve

@@ -168,12 +168,14 @@ extension ApplicationServices {
         !connectorAccess.isRestricted(.calendar)
       else { throw ProactiveCheckError("Otto may not read this calendar.") }
       let hours = min(max(Double(arguments["windowHours"] ?? "24") ?? 24, 1), 72)
+      let lookbackMinutes = min(max(Double(arguments["lookbackMinutes"] ?? "0") ?? 0, 0), 180)
       let formatter = ISO8601DateFormatter()
       let now = Date.now
+      let timeMin = now.addingTimeInterval(-lookbackMinutes * 60)
       let response = try await appConnections.request(
         account: account, path: "calendars/primary/events",
         query: [
-          URLQueryItem(name: "timeMin", value: formatter.string(from: now)),
+          URLQueryItem(name: "timeMin", value: formatter.string(from: timeMin)),
           URLQueryItem(
             name: "timeMax", value: formatter.string(from: now.addingTimeInterval(hours * 3600))),
           URLQueryItem(name: "singleEvents", value: "true"),
@@ -185,11 +187,16 @@ extension ApplicationServices {
         guard let id = event["id"]?.stringValue else { return nil }
         let start =
           event["start"]?["dateTime"]?.stringValue ?? event["start"]?["date"]?.stringValue ?? ""
+        let end =
+          event["end"]?["dateTime"]?.stringValue ?? event["end"]?["date"]?.stringValue ?? ""
         let location = event["location"]?.stringValue.map { " at \($0)" } ?? ""
+        var markers: [String] = []
+        if !start.isEmpty { markers.append("start=\(start)") }
+        if !end.isEmpty { markers.append("end=\(end)") }
         return ProactiveConnectorItem(
           id: id, title: event["summary"]?.stringValue ?? "(untitled event)",
           detail: "Starts \(start)\(location)", url: event["htmlLink"]?.stringValue,
-          updatedAt: event["updated"]?.stringValue)
+          updatedAt: event["updated"]?.stringValue, markers: markers)
       }
     default:
       throw ProactiveCheckError("Otto cannot read \(parts[0]) with \(tool).")

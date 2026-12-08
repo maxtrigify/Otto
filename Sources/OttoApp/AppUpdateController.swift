@@ -119,14 +119,18 @@ final class AppUpdateController: ObservableObject {
         rolloutBucket: rolloutBucket()
       )
       if let release {
-        availableRelease = release
-        phase = .idle
         let skipped = UserDefaults.standard.string(forKey: Self.skippedVersionKey)
-        let isFirstAutomaticPresentation = automaticallyPresentedVersions.insert(
-          release.version
-        ).inserted
-        if userInitiated || (release.version != skipped && isFirstAutomaticPresentation) {
-          isPresentingUpdateSheet = true
+        if !userInitiated && release.version == skipped {
+          availableRelease = nil
+          phase = .idle
+        } else {
+          availableRelease = release
+          phase = .idle
+          // Background checks surface via FloatingUpdateToastView in the top-right corner;
+          // only explicit "Check for Updates…" opens the modal release-notes sheet.
+          if userInitiated {
+            isPresentingUpdateSheet = true
+          }
         }
       } else {
         availableRelease = nil
@@ -142,6 +146,7 @@ final class AppUpdateController: ObservableObject {
   func skipAvailableVersion() {
     guard let release = availableRelease else { return }
     UserDefaults.standard.set(release.version, forKey: Self.skippedVersionKey)
+    availableRelease = nil
     isPresentingUpdateSheet = false
   }
 

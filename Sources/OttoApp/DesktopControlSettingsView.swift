@@ -22,7 +22,9 @@ final class DesktopControlSetupModel: ObservableObject {
   @Published var accessibility = DesktopControlReadiness.hasAccessibility
   @Published var screenRecording = DesktopControlReadiness.hasScreenRecording
   @Published var busy: String?
+  @Published var installing = false
   @Published var message: String?
+  @Published var installMessage: String?
 
   private let runner = AgentDesktopRunner()
 
@@ -47,21 +49,60 @@ final class DesktopControlSetupModel: ObservableObject {
 
   func install() async {
     guard let brew = brewPath else {
-      message =
+      let notice =
         "Homebrew is not installed. Run `\(AgentDesktopLocator.installCommand)` in Terminal once Homebrew is set up, or install from github.com/vercel-labs/agent-desktop."
+      installMessage = notice
+      message = notice
       return
     }
+    installing = true
     busy = "Installing agent-desktop with Homebrew…"
+    installMessage = nil
     message = nil
-    let failure = await Self.run(
-      executable: brew, arguments: ["install", "agent-desktop"], timeout: .seconds(600))
+    var failure = await Self.run(
+      executable: brew,
+      arguments: ["install", "agent-desktop"],
+      allowBrewAutoUpdate: false,
+      timeout: .seconds(600)
+    )
+    if let firstFailure = failure, Self.shouldRetryAfterBrewUpdate(firstFailure) {
+      busy = "Updating Homebrew and installing agent-desktop…"
+      failure = await Self.run(
+        executable: brew,
+        arguments: ["install", "agent-desktop"],
+        allowBrewAutoUpdate: true,
+        timeout: .seconds(600)
+      )
+    }
+    installing = false
     busy = nil
     if let failure {
-      message = "Homebrew could not install agent-desktop: \(failure)"
+      let notice = "Homebrew could not install agent-desktop: \(failure)"
+      installMessage = notice
+      message = notice
     } else {
+      installMessage = nil
       message = "Installed. Now grant Otto access to your apps."
     }
     await refresh()
+  }
+
+  nonisolated static func shouldRetryAfterBrewUpdate(_ failure: String) -> Bool {
+    let lowered = failure.lowercased()
+    return lowered.contains("no available formula")
+      || lowered.contains("no formulae")
+      || lowered.contains("could not find")
+  }
+
+  nonisolated static func combinedErrorOutput(stderr: Data, stdout: Data, exitCode: Int32) -> String
+  {
+    let errText = String(decoding: stderr, as: UTF8.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if !errText.isEmpty { return String(errText.suffix(300)) }
+    let outText = String(decoding: stdout, as: UTF8.self)
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+    if !outText.isEmpty { return String(outText.suffix(300)) }
+    return "exit status \(exitCode)"
   }
 
   /// Opens System Settings with agent-desktop's own guide, which shows which app to add.
@@ -114,32 +155,42 @@ final class DesktopControlSetupModel: ObservableObject {
   }
 
   /// Runs a setup command and returns why it failed, or nil when it succeeded.
-  private static func run(executable: String, arguments: [String], timeout: Duration) async
-    -> String?
-  {
+  private static func run(
+    executable: String,
+    arguments: [String],
+    allowBrewAutoUpdate: Bool = false,
+    timeout: Duration
+  ) async -> String? {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
-    process.environment = [
+    var environment = [
       "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-      "HOME": NSHomeDirectory(), "HOMEBREW_NO_AUTO_UPDATE": "1", "NONINTERACTIVE": "1",
+      "HOME": NSHomeDirectory(),
+      "NONINTERACTIVE": "1",
     ]
+    if !allowBrewAutoUpdate {
+      environment["HOMEBREW_NO_AUTO_UPDATE"] = "1"
+    }
+    process.environment = environment
     process.standardInput = FileHandle.nullDevice
-    process.standardOutput = FileHandle.nullDevice
+    let output = Pipe()
     let errors = Pipe()
+    process.standardOutput = output
     process.standardError = errors
     do { try process.run() } catch { return error.localizedDescription }
     let watchdog = Task {
       try? await Task.sleep(for: timeout)
       if !Task.isCancelled, process.isRunning { process.terminate() }
     }
-    let stderr = await Task.detached { errors.fileHandleForReading.readDataToEndOfFile() }.value
+    async let stdoutData = Task.detached { output.fileHandleForReading.readDataToEndOfFile() }.value
+    async let stderrData = Task.detached { errors.fileHandleForReading.readDataToEndOfFile() }.value
+    let (stdout, stderr) = await (stdoutData, stderrData)
     while process.isRunning { try? await Task.sleep(for: .milliseconds(50)) }
     watchdog.cancel()
     guard process.terminationStatus == 0 else {
-      let text = String(decoding: stderr, as: UTF8.self)
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      return text.isEmpty ? "exit status \(process.terminationStatus)" : String(text.suffix(300))
+      return Self.combinedErrorOutput(
+        stderr: stderr, stdout: stdout, exitCode: process.terminationStatus)
     }
     return nil
   }
@@ -173,12 +224,21 @@ struct DesktopControlSettingsView: View {
           title: "agent-desktop command",
           detail: model.installed
             ? "Installed" + (model.version.map { " · \($0)" } ?? "")
-            : "Not installed",
+            : (model.installing ? (model.busy ?? "Installing…") : "Not installed"),
           ok: model.installed
         ) {
           if !model.installed {
-            Button("Install") { Task { await model.install() } }
+            if model.installing {
+              ProgressView().controlSize(.small)
+            } else {
+              Button("Install") { Task { await model.install() } }
+            }
           }
+        }
+        if let installMessage = model.installMessage, !model.installed {
+          Text(installMessage).font(.callout).foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            .textSelection(.enabled)
         }
         statusRow(
           title: "Accessibility",

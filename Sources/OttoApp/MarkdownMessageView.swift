@@ -1,6 +1,7 @@
 import AppKit
 import OttoModels
 import SwiftUI
+import os
 
 /// Renders agent prose as structured markdown: headings, fenced code (including ASCII/Mermaid
 /// diagrams), lists, tables, quotes, and inline emphasis. Built for the conversation surface —
@@ -36,15 +37,42 @@ struct MarkdownMessageView: View, Equatable {
       && lhs.resultScope == rhs.resultScope
   }
 
-  private var baseSize: Double { max(9, 11.5 * scale) }
-
   var body: some View {
+    let blocks = presentedBlocks ?? MarkdownBlockParser.parse(text)
     VStack(alignment: .leading, spacing: 9 * scale) {
-      ForEach(presentedBlocks ?? MarkdownBlockParser.parse(text)) { block in
-        blockView(block.content)
+      ForEach(blocks) { block in
+        MarkdownBlockRowView(
+          content: block.content,
+          scale: scale,
+          palette: palette,
+          assetDirectory: assetDirectory,
+          resultScope: resultScope
+        )
+        .equatable()
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
+  }
+}
+
+/// Renders one parsed markdown block behind an `Equatable` boundary so streaming updates to the
+/// trailing active block skip rebuilding every already-settled block above it.
+private struct MarkdownBlockRowView: View, Equatable {
+  let content: MarkdownBlockContent
+  let scale: Double
+  let palette: OttoPalette
+  let assetDirectory: URL?
+  let resultScope: String
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.content == rhs.content && lhs.scale == rhs.scale && lhs.palette == rhs.palette
+      && lhs.assetDirectory == rhs.assetDirectory && lhs.resultScope == rhs.resultScope
+  }
+
+  private var baseSize: Double { max(9, 11.5 * scale) }
+
+  var body: some View {
+    blockView(content)
   }
 
   @ViewBuilder
@@ -205,9 +233,13 @@ struct MarkdownMessageView: View, Equatable {
 /// Caches the inline markdown parse, the costly part of styling a line. Palette and size are
 /// applied afterwards, so one entry serves every theme and scale.
 enum InlineMarkdownCache {
-  private final class Parsed {
+  private final class Parsed: @unchecked Sendable {
     let value: AttributedString
-    init(_ value: AttributedString) { self.value = value }
+    let hasLink: Bool
+    init(_ value: AttributedString) {
+      self.value = value
+      self.hasLink = value.runs.contains { $0.link != nil }
+    }
   }
 
   nonisolated(unsafe) private static let cache: NSCache<NSString, Parsed> = {
@@ -216,9 +248,9 @@ enum InlineMarkdownCache {
     return cache
   }()
 
-  static func parse(_ source: String) -> AttributedString {
+  private static func entry(for source: String) -> Parsed {
     let key = source as NSString
-    if let cached = cache.object(forKey: key) { return cached.value }
+    if let cached = cache.object(forKey: key) { return cached }
     let parsed =
       (try? AttributedString(
         markdown: source,
@@ -226,8 +258,17 @@ enum InlineMarkdownCache {
           interpretedSyntax: .inlineOnlyPreservingWhitespace
         )
       )) ?? AttributedString(source)
-    cache.setObject(Parsed(parsed), forKey: key)
-    return parsed
+    let box = Parsed(parsed)
+    cache.setObject(box, forKey: key)
+    return box
+  }
+
+  static func parse(_ source: String) -> AttributedString {
+    entry(for: source).value
+  }
+
+  static func containsLink(_ source: String) -> Bool {
+    entry(for: source).hasLink
   }
 }
 
@@ -250,15 +291,7 @@ struct MarkdownInlineLinkInteraction: ViewModifier {
 
 enum MarkdownInlineLinkPolicy {
   static func containsLink(_ source: String) -> Bool {
-    guard
-      let attributed = try? AttributedString(
-        markdown: source,
-        options: AttributedString.MarkdownParsingOptions(
-          interpretedSyntax: .inlineOnlyPreservingWhitespace
-        )
-      )
-    else { return false }
-    return attributed.runs.contains { $0.link != nil }
+    InlineMarkdownCache.containsLink(source)
   }
 }
 
@@ -498,7 +531,7 @@ private struct CodeBlockView: View {
 
 // MARK: - Block model and parser
 
-enum MarkdownBlockContent: Equatable {
+enum MarkdownBlockContent: Equatable, Sendable {
   case email(ChatEmailDraft)
   case inbox(ChatInbox)
   case answerCard(OttoAnswerCard)
@@ -512,21 +545,42 @@ enum MarkdownBlockContent: Equatable {
   case image(alt: String, target: String)
 }
 
-struct MarkdownListItem: Equatable {
+struct MarkdownListItem: Equatable, Sendable {
   let marker: String
   let indent: Int
   let text: String
 }
 
-struct MarkdownBlock: Identifiable, Equatable {
+struct MarkdownBlock: Identifiable, Equatable, Sendable {
   let id: Int
   let content: MarkdownBlockContent
 }
 
 enum MarkdownBlockParser {
-  private final class Parsed {
+  private final class Parsed: @unchecked Sendable {
     let blocks: [MarkdownBlock]
     init(_ blocks: [MarkdownBlock]) { self.blocks = blocks }
+  }
+
+  /// Cached settled prefix for an actively streaming message so appending tokens only re-parses
+  /// the trailing active block instead of re-parsing the whole document on every token.
+  private struct StreamCacheEntry: Sendable {
+    var settledSource: String
+    var settledUTF8Count: Int
+    var settledBlocks: [MarkdownBlock]
+  }
+
+  private struct LineSlice {
+    let text: Substring
+    /// UTF-8 offset within the chunk immediately after this line's `\n` (or chunk end).
+    let endUTF8Offset: Int
+    let hasNewline: Bool
+  }
+
+  private struct ChunkParseResult {
+    let settledBlocks: [MarkdownBlock]
+    let settledUTF8Count: Int
+    let trailingBlocks: [MarkdownBlock]
   }
 
   /// Switching chats rebuilds every visible row, so parsing the same completed messages again
@@ -537,21 +591,157 @@ enum MarkdownBlockParser {
     return cache
   }()
 
+  private static let streamCache = OSAllocatedUnfairLock<[StreamCacheEntry]>(initialState: [])
+  private static let maxStreamEntries = 8
+
   static func parse(_ source: String) -> [MarkdownBlock] {
     let key = source as NSString
     if let cached = cache.object(forKey: key) { return cached.blocks }
-    let blocks = uncachedParse(source)
+
+    let blocks: [MarkdownBlock]
+    if mayBeLegacyEmail(source) {
+      if let email = ChatEmailDraft.legacy(source) {
+        blocks = [MarkdownBlock(id: 0, content: .email(email))]
+      } else {
+        let parsed = parseChunk(source[...], startID: 0)
+        blocks = parsed.settledBlocks + parsed.trailingBlocks
+      }
+    } else {
+      blocks = incrementalParse(source)
+    }
+
     cache.setObject(Parsed(blocks), forKey: key)
     return blocks
   }
 
-  private static func uncachedParse(_ source: String) -> [MarkdownBlock] {
-    if let email = ChatEmailDraft.legacy(source) {
-      return [MarkdownBlock(id: 0, content: .email(email))]
+  /// O(1) prefix guard so non-email messages skip `ChatEmailDraft.legacy`'s full-document split.
+  private static func mayBeLegacyEmail(_ source: String) -> Bool {
+    let trimmedStart = source.drop(while: { $0.isWhitespace || $0.isNewline })
+    let firstLine = trimmedStart.prefix(while: { $0 != "\n" })
+    if firstLine.hasPrefix("Subject: ") { return true }
+    if firstLine.hasPrefix("**") {
+      return firstLine.replacingOccurrences(of: "**", with: "").hasPrefix("Subject: ")
     }
+    return false
+  }
+
+  private static func hasUTF8Prefix(_ source: String, _ prefix: String) -> Bool {
+    let prefixCount = prefix.utf8.count
+    guard source.utf8.count >= prefixCount else { return false }
+    if prefixCount == 0 { return true }
+    return source.utf8.prefix(prefixCount).elementsEqual(prefix.utf8)
+  }
+
+  private static func incrementalParse(_ source: String) -> [MarkdownBlock] {
+    let sourceUTF8Count = source.utf8.count
+    let matchedEntry: StreamCacheEntry? = streamCache.withLock { entries in
+      var bestIndex: Int?
+      var bestLength = -1
+      for (index, entry) in entries.enumerated() {
+        if entry.settledUTF8Count <= sourceUTF8Count,
+          entry.settledUTF8Count > bestLength,
+          hasUTF8Prefix(source, entry.settledSource)
+        {
+          bestIndex = index
+          bestLength = entry.settledUTF8Count
+        }
+      }
+      guard let bestIndex else { return nil }
+      let hit = entries.remove(at: bestIndex)
+      entries.append(hit)
+      return hit
+    }
+
+    if let entry = matchedEntry {
+      let splitIndex = source.utf8.index(source.utf8.startIndex, offsetBy: entry.settledUTF8Count)
+      let tail = source[splitIndex...]
+      let chunk = parseChunk(tail, startID: entry.settledBlocks.count)
+      if chunk.settledUTF8Count > 0 {
+        let newSettledUTF8Count = entry.settledUTF8Count + chunk.settledUTF8Count
+        let newSettledEnd = source.utf8.index(
+          source.utf8.startIndex, offsetBy: newSettledUTF8Count)
+        let newSettledSource = String(source[..<newSettledEnd])
+        let combinedSettled = entry.settledBlocks + chunk.settledBlocks
+        recordStreamEntry(
+          StreamCacheEntry(
+            settledSource: newSettledSource,
+            settledUTF8Count: newSettledUTF8Count,
+            settledBlocks: combinedSettled
+          ),
+          replacingPrefixUTF8Count: entry.settledUTF8Count
+        )
+        return combinedSettled + chunk.trailingBlocks
+      }
+      return entry.settledBlocks + chunk.trailingBlocks
+    }
+
+    let chunk = parseChunk(source[...], startID: 0)
+    if chunk.settledUTF8Count > 0 {
+      let settledEnd = source.utf8.index(
+        source.utf8.startIndex, offsetBy: chunk.settledUTF8Count)
+      recordStreamEntry(
+        StreamCacheEntry(
+          settledSource: String(source[..<settledEnd]),
+          settledUTF8Count: chunk.settledUTF8Count,
+          settledBlocks: chunk.settledBlocks
+        ),
+        replacingPrefixUTF8Count: nil
+      )
+    }
+    return chunk.settledBlocks + chunk.trailingBlocks
+  }
+
+  private static func recordStreamEntry(
+    _ entry: StreamCacheEntry, replacingPrefixUTF8Count oldCount: Int?
+  ) {
+    streamCache.withLock { entries in
+      if let oldCount,
+        let existingIndex = entries.lastIndex(where: {
+          $0.settledUTF8Count == oldCount && hasUTF8Prefix(entry.settledSource, $0.settledSource)
+        })
+      {
+        entries.remove(at: existingIndex)
+      }
+      entries.append(entry)
+      if entries.count > maxStreamEntries {
+        entries.removeFirst(entries.count - maxStreamEntries)
+      }
+    }
+  }
+
+  private static func splitLines(_ slice: Substring) -> [LineSlice] {
+    var result: [LineSlice] = []
+    let utf8 = slice.utf8
+    var lineStart = utf8.startIndex
+    var cursor = lineStart
+    var offset = 0
+
+    while cursor < utf8.endIndex {
+      if utf8[cursor] == 0x0A {  // '\n'
+        let next = utf8.index(after: cursor)
+        offset += 1
+        result.append(
+          LineSlice(text: slice[lineStart..<cursor], endUTF8Offset: offset, hasNewline: true)
+        )
+        lineStart = next
+        cursor = next
+      } else {
+        cursor = utf8.index(after: cursor)
+        offset += 1
+      }
+    }
+    result.append(
+      LineSlice(text: slice[lineStart..<utf8.endIndex], endUTF8Offset: offset, hasNewline: false)
+    )
+    return result
+  }
+
+  private static func parseChunk(_ slice: Substring, startID: Int) -> ChunkParseResult {
     var blocks: [MarkdownBlockContent] = []
+    var settledBlockCount = 0
+    var settledUTF8Offset = 0
     var paragraph: [String] = []
-    var lines = ArraySlice(source.components(separatedBy: "\n"))
+    var lines = ArraySlice(splitLines(slice))
 
     func flushParagraph() {
       let joined = paragraph.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -559,8 +749,9 @@ enum MarkdownBlockParser {
       if !joined.isEmpty { blocks.append(.paragraph(joined)) }
     }
 
-    while let line = lines.first {
+    while let lineSlice = lines.first {
       lines = lines.dropFirst()
+      let line = String(lineSlice.text)
       let trimmed = line.trimmingCharacters(in: .whitespaces)
 
       if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
@@ -569,79 +760,125 @@ enum MarkdownBlockParser {
         let language = trimmed.dropFirst(3).trimmingCharacters(in: .whitespaces)
         var code: [String] = []
         var closed = false
+        var closingSlice: LineSlice?
         while let next = lines.first {
           lines = lines.dropFirst()
-          if next.trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
+          if next.text.trimmingCharacters(in: .whitespaces).hasPrefix(fence) {
             closed = true
+            closingSlice = next
             break
           }
-          code.append(next)
+          code.append(String(next.text))
         }
         let content = code.joined(separator: "\n")
         blocks.append(
           (closed ? ChatResult.block(language: language, source: content) : nil)
             ?? .code(language: language.isEmpty ? nil : language, code: content))
+        if closed, let closingSlice, closingSlice.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = closingSlice.endUTF8Offset
+        }
         continue
       }
 
       if trimmed.isEmpty {
         flushParagraph()
+        if lineSlice.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = lineSlice.endUTF8Offset
+        }
         continue
       }
 
       if let heading = headingBlock(trimmed) {
         flushParagraph()
         blocks.append(heading)
+        if lineSlice.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = lineSlice.endUTF8Offset
+        }
         continue
       }
 
       if isRule(trimmed) {
         flushParagraph()
         blocks.append(.rule)
+        if lineSlice.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = lineSlice.endUTF8Offset
+        }
         continue
       }
 
       if let image = imageBlock(trimmed) {
         flushParagraph()
         blocks.append(image)
+        if lineSlice.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = lineSlice.endUTF8Offset
+        }
         continue
       }
 
       if trimmed.hasPrefix(">") {
         flushParagraph()
         var quoteLines = [String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces)]
-        while let next = lines.first?.trimmingCharacters(in: .whitespaces), next.hasPrefix(">") {
+        var lastQuoteSlice = lineSlice
+        while let next = lines.first,
+          next.text.trimmingCharacters(in: .whitespaces).hasPrefix(">")
+        {
           lines = lines.dropFirst()
-          quoteLines.append(String(next.dropFirst()).trimmingCharacters(in: .whitespaces))
+          lastQuoteSlice = next
+          let nextTrimmed = next.text.trimmingCharacters(in: .whitespaces)
+          quoteLines.append(String(nextTrimmed.dropFirst()).trimmingCharacters(in: .whitespaces))
         }
         blocks.append(.quote(quoteLines.joined(separator: "\n")))
+        if let following = lines.first, following.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = lastQuoteSlice.endUTF8Offset
+        }
         continue
       }
 
       if trimmed.hasPrefix("|"),
-        let separator = lines.first?.trimmingCharacters(in: .whitespaces),
+        let separator = lines.first?.text.trimmingCharacters(in: .whitespaces),
         isTableSeparator(separator)
       {
         flushParagraph()
-        lines = lines.dropFirst()
+        var lastTableSlice = lines.removeFirst()
         let header = tableCells(trimmed)
         var rows: [[String]] = []
-        while let next = lines.first?.trimmingCharacters(in: .whitespaces), next.hasPrefix("|") {
+        while let next = lines.first,
+          next.text.trimmingCharacters(in: .whitespaces).hasPrefix("|")
+        {
           lines = lines.dropFirst()
-          rows.append(tableCells(next, columnCount: header.count))
+          lastTableSlice = next
+          rows.append(
+            tableCells(
+              next.text.trimmingCharacters(in: .whitespaces), columnCount: header.count))
         }
         blocks.append(.table(header: header, rows: rows))
+        if let following = lines.first, following.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = lastTableSlice.endUTF8Offset
+        }
         continue
       }
 
       if let item = listItem(line) {
         flushParagraph()
         var items = [item]
-        while let next = lines.first, let nextItem = listItem(next) {
+        var lastListSlice = lineSlice
+        while let next = lines.first, let nextItem = listItem(String(next.text)) {
           lines = lines.dropFirst()
+          lastListSlice = next
           items.append(nextItem)
         }
         blocks.append(.list(items: items))
+        if let following = lines.first, following.hasNewline {
+          settledBlockCount = blocks.count
+          settledUTF8Offset = lastListSlice.endUTF8Offset
+        }
         continue
       }
 
@@ -649,7 +886,17 @@ enum MarkdownBlockParser {
     }
     flushParagraph()
 
-    return blocks.enumerated().map { MarkdownBlock(id: $0.offset, content: $0.element) }
+    let settled = blocks[..<settledBlockCount].enumerated().map {
+      MarkdownBlock(id: startID + $0.offset, content: $0.element)
+    }
+    let trailing = blocks[settledBlockCount...].enumerated().map {
+      MarkdownBlock(id: startID + settledBlockCount + $0.offset, content: $0.element)
+    }
+    return ChunkParseResult(
+      settledBlocks: settled,
+      settledUTF8Count: settledUTF8Offset,
+      trailingBlocks: trailing
+    )
   }
 
   private static func headingBlock(_ trimmed: String) -> MarkdownBlockContent? {

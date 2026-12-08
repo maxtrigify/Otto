@@ -90,8 +90,8 @@ public actor SQLiteWorkspaceStore {
       )
       let existingVersion = try scalarInt(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations", on: database)
-      guard existingVersion <= 2 else {
-        throw PersistenceError.unsupportedSchema(found: existingVersion, supported: 2)
+      guard existingVersion <= 3 else {
+        throw PersistenceError.unsupportedSchema(found: existingVersion, supported: 3)
       }
       try execute(
         """
@@ -202,10 +202,87 @@ public actor SQLiteWorkspaceStore {
         CREATE INDEX IF NOT EXISTS audit_created_at ON audit_events(created_at);
         INSERT OR IGNORE INTO schema_migrations(version, applied_at)
           VALUES (2, datetime('now'));
+        CREATE TABLE IF NOT EXISTS agent_transcripts (
+            node_id TEXT PRIMARY KEY,
+            transcript_json BLOB NOT NULL,
+            updated_at REAL NOT NULL
+        );
+        INSERT OR IGNORE INTO schema_migrations(version, applied_at)
+          VALUES (3, datetime('now'));
         COMMIT;
         """,
         on: database
       )
+    }
+  }
+
+  /// Persists an agent's provider-agnostic chat transcript in `workspace.sqlite` so history
+  /// survives restarts, updates, and provider/model changes without relying on external CLI files.
+  public func saveAgentTranscript(_ data: Data, for nodeID: UUID) throws {
+    try migrate()
+    try withDatabase { database in
+      let sql = """
+        INSERT INTO agent_transcripts(node_id, transcript_json, updated_at)
+        VALUES(?, ?, ?)
+        ON CONFLICT(node_id) DO UPDATE SET
+          transcript_json = excluded.transcript_json,
+          updated_at = excluded.updated_at
+        """
+      var statement: OpaquePointer?
+      guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+        throw storeError(database)
+      }
+      defer { sqlite3_finalize(statement) }
+      try bindText(nodeID.uuidString, at: 1, to: statement, database: database)
+      let bindResult = data.withUnsafeBytes { bytes in
+        sqlite3_bind_blob(
+          statement,
+          2,
+          bytes.baseAddress,
+          Int32(bytes.count),
+          unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        )
+      }
+      guard bindResult == SQLITE_OK else {
+        throw storeError(database)
+      }
+      sqlite3_bind_double(statement, 3, Date().timeIntervalSince1970)
+      guard sqlite3_step(statement) == SQLITE_DONE else {
+        throw storeError(database)
+      }
+    }
+  }
+
+  public func loadAgentTranscript(for nodeID: UUID) throws -> Data? {
+    try migrate()
+    return try withDatabase { database in
+      let sql = "SELECT transcript_json FROM agent_transcripts WHERE node_id = ?"
+      var statement: OpaquePointer?
+      guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+        throw storeError(database)
+      }
+      defer { sqlite3_finalize(statement) }
+      try bindText(nodeID.uuidString, at: 1, to: statement, database: database)
+      guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+      guard let bytes = sqlite3_column_blob(statement, 0) else { return nil }
+      let count = Int(sqlite3_column_bytes(statement, 0))
+      return Data(bytes: bytes, count: count)
+    }
+  }
+
+  public func deleteAgentTranscript(for nodeID: UUID) throws {
+    try migrate()
+    try withDatabase { database in
+      let sql = "DELETE FROM agent_transcripts WHERE node_id = ?"
+      var statement: OpaquePointer?
+      guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else {
+        throw storeError(database)
+      }
+      defer { sqlite3_finalize(statement) }
+      try bindText(nodeID.uuidString, at: 1, to: statement, database: database)
+      guard sqlite3_step(statement) == SQLITE_DONE else {
+        throw storeError(database)
+      }
     }
   }
 

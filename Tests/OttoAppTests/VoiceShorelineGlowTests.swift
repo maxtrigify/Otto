@@ -66,3 +66,17 @@ private func emptyContext() -> VoiceContext {
   #expect(chat.showing == "Coder")
   #expect(chat.nodeID == bot.nodeID)
 }
+
+@Test func voiceScreenIncludesUnsentComposerTextAndPastes() {
+  #expect(VoiceController.composerDraftSummary(text: "  \n ", pastes: [], imagePaths: []) == nil)
+
+  let summary = VoiceController.composerDraftSummary(
+    text: "Check this founder note",
+    pastes: ["Long message pasted from founder about Q4 priorities."],
+    imagePaths: ["/tmp/screenshot.png"]
+  )
+  #expect(summary?.contains("Unsent text in chat composer: Check this founder note") == true)
+  #expect(
+    summary?.contains("Long message pasted from founder about Q4 priorities.") == true)
+  #expect(summary?.contains("Unsent attached images in chat composer: screenshot.png") == true)
+}

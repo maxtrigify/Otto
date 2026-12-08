@@ -70,34 +70,112 @@ public struct AnthropicMessagesBackend: HarnessModelBackend {
     return urlRequest
   }
 
+  private static let ephemeralCacheControl: JSONValue = .object([
+    "type": .string("ephemeral")
+  ])
+
   func requestBody(
     for request: HarnessBackendRequest, messages: [JSONValue]? = nil, stream: Bool = false
   ) throws -> Data {
-    let messages = try messages ?? requestMessages(for: request)
+    let rawMessages = try messages ?? requestMessages(for: request)
+    let cachedMessages = Self.applyingCacheBreakpoint(to: rawMessages)
+    let systemValue: JSONValue =
+      request.systemInstructions.isEmpty
+      ? .string("")
+      : .array([
+        .object([
+          "type": .string("text"),
+          "text": .string(request.systemInstructions),
+          "cache_control": Self.ephemeralCacheControl,
+        ])
+      ])
     var body: [String: JSONValue] = [
       "model": .string(request.modelID),
       "max_tokens": .number(Double(maximumOutputTokens)),
-      "system": .string(request.systemInstructions),
-      "messages": .array(messages),
+      "system": systemValue,
+      "messages": .array(cachedMessages),
     ]
     if stream { body["stream"] = .bool(true) }
     if !request.tools.isEmpty {
       let names = HarnessToolNaming.safeNames(request.tools)
-      body["tools"] = .array(
-        request.tools.compactMap { tool in
-          guard let name = names.first(where: { $0.value == tool.name })?.key else { return nil }
-          return .object([
-            "name": .string(name),
-            "description": .string(String(tool.description.prefix(1_024))),
-            "input_schema": tool.inputSchema,
-          ])
-        })
+      var toolObjects: [[String: JSONValue]] = request.tools.compactMap { tool in
+        guard let name = names.first(where: { $0.value == tool.name })?.key else { return nil }
+        return [
+          "name": .string(name),
+          "description": .string(String(tool.description.prefix(1_024))),
+          "input_schema": tool.inputSchema,
+        ]
+      }
+      if !toolObjects.isEmpty {
+        toolObjects[toolObjects.count - 1]["cache_control"] = Self.ephemeralCacheControl
+        body["tools"] = .array(toolObjects.map(JSONValue.object))
+      }
     }
     if let effort = request.reasoningEffort {
       body["thinking"] = .object(["type": .string("adaptive")])
       body["output_config"] = .object(["effort": .string(effort)])
     }
     return try HarnessJSON.stableEncoder.encode(JSONValue.object(body))
+  }
+
+  /// Attaches a single ephemeral cache breakpoint to the latest cacheable block in `messages`,
+  /// stripping any stale `cache_control` markers from earlier turns so multi-turn tool loops stay
+  /// within Anthropic's 4-breakpoint ceiling.
+  private static func applyingCacheBreakpoint(to messages: [JSONValue]) -> [JSONValue] {
+    guard !messages.isEmpty else { return messages }
+    var result = messages.map(strippingCacheControl(from:))
+    for index in stride(from: result.count - 1, through: 0, by: -1) {
+      if let marked = attachingCacheBreakpoint(to: result[index]) {
+        result[index] = marked
+        break
+      }
+    }
+    return result
+  }
+
+  private static func strippingCacheControl(from message: JSONValue) -> JSONValue {
+    guard case .object(var object) = message,
+      case .array(let blocks) = object["content"]
+    else { return message }
+    object["content"] = .array(
+      blocks.map { block in
+        guard case .object(var dict) = block, dict["cache_control"] != nil else { return block }
+        dict.removeValue(forKey: "cache_control")
+        return .object(dict)
+      })
+    return .object(object)
+  }
+
+  private static func attachingCacheBreakpoint(to message: JSONValue) -> JSONValue? {
+    guard case .object(var object) = message, let content = object["content"] else { return nil }
+    switch content {
+    case .string(let text):
+      guard !text.isEmpty else { return nil }
+      object["content"] = .array([
+        .object([
+          "type": .string("text"),
+          "text": .string(text),
+          "cache_control": ephemeralCacheControl,
+        ])
+      ])
+      return .object(object)
+    case .array(var blocks):
+      for blockIndex in stride(from: blocks.count - 1, through: 0, by: -1) {
+        guard case .object(var block) = blocks[blockIndex] else { continue }
+        let type = block["type"]
+        if type == .string("thinking") || type == .string("redacted_thinking") { continue }
+        if type == .string("text"), case .string(let text) = block["text"], text.isEmpty {
+          continue
+        }
+        block["cache_control"] = ephemeralCacheControl
+        blocks[blockIndex] = .object(block)
+        object["content"] = .array(blocks)
+        return .object(object)
+      }
+      return nil
+    default:
+      return nil
+    }
   }
 
   func parseResponse(_ data: Data, priorMessages: [JSONValue]) throws -> HarnessBackendResponse {

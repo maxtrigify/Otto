@@ -6,6 +6,16 @@ public enum AgentResourcePressure: String, Codable, CaseIterable, Sendable {
   case critical
 }
 
+public enum AgentResourcePriority: Int, Codable, CaseIterable, Comparable, Sendable {
+  case routine = 0
+  case delegated = 1
+  case userInteractive = 2
+
+  public static func < (lhs: AgentResourcePriority, rhs: AgentResourcePriority) -> Bool {
+    lhs.rawValue < rhs.rawValue
+  }
+}
+
 public struct AgentResourceSchedulerConfiguration: Sendable, Equatable {
   public var nominalLimit: Int
   public var elevatedLimit: Int
@@ -47,6 +57,7 @@ public struct AgentResourceSchedulerSnapshot: Sendable, Equatable {
 public actor AgentResourceScheduler {
   private struct Waiter {
     let id: UUID
+    let priority: AgentResourcePriority
     let continuation: CheckedContinuation<Void, any Error>
   }
 
@@ -59,7 +70,10 @@ public actor AgentResourceScheduler {
     self.configuration = configuration
   }
 
-  public func acquire(_ id: UUID) async throws {
+  public func acquire(
+    _ id: UUID,
+    priority: AgentResourcePriority = .userInteractive
+  ) async throws {
     try Task.checkCancellation()
     if running.contains(id) { return }
     if running.count < concurrencyLimit {
@@ -72,11 +86,19 @@ public actor AgentResourceScheduler {
         if Task.isCancelled {
           continuation.resume(throwing: CancellationError())
         } else {
-          queue.append(Waiter(id: id, continuation: continuation))
+          enqueue(Waiter(id: id, priority: priority, continuation: continuation))
         }
       }
     } onCancel: {
       Task { await self.cancelQueued(id) }
+    }
+  }
+
+  private func enqueue(_ waiter: Waiter) {
+    if let index = queue.firstIndex(where: { $0.priority < waiter.priority }) {
+      queue.insert(waiter, at: index)
+    } else {
+      queue.append(waiter)
     }
   }
 

@@ -74,6 +74,14 @@ public final class ProactiveRuntime {
   public let policy: ProactivePolicyStore
   public let autoTap: ProactiveAutoTapService
   public let learning: ProactiveLearningLoop
+  /// Event-driven ambient bus (Git FSEvents/DispatchSource + webhook/messaging/agent pushes).
+  public let ambientBus: AmbientEventBus
+  /// Tier-2 read-only background prep service that stages drafts into HomeReviewStore.
+  public let silentPrep: ProactiveSilentPrepService
+  /// Scores and routes proactive signals to HomeBrief, SideAgentDock, or NotchIsland.
+  public let interruptionRouter: ProactiveInterruptionRouter
+  /// Set false in tests or power-constrained contexts to disable Tier-2 silent prep.
+  public var silentPrepEnabled = true
   /// Deterministic by default; set `synthesizer.reasoning` to let a model word digests.
   public var synthesizer = ProactiveSynthesizer()
   /// Sends a "Do it" prompt to an agent. Nil uses `ApplicationServices.sendPrompt`.
@@ -135,6 +143,39 @@ public final class ProactiveRuntime {
     pushBridge = ProactivePushBridge(workspacePath: services.defaultWorkspacePath) {
       [weak services] push in
       await services?.deliverProactivePush(push) ?? false
+    }
+    let bus = AmbientEventBus()
+    ambientBus = bus
+    silentPrep = ProactiveSilentPrepService(
+      workspacePath: services.defaultWorkspacePath,
+      reviewStager: { [weak services] review in
+        try await MainActor.run {
+          guard let services else { throw ProactiveCheckError("Otto is not running.") }
+          return try services.homeReviews.add(review)
+        }
+      }
+    )
+    interruptionRouter = ProactiveInterruptionRouter(
+      briefSink: { [weak services] payload in
+        await MainActor.run {
+          guard let services else { return }
+          _ = try? services.dailyBrief.add([
+            BriefItem(
+              kind: .update,
+              title: payload.title,
+              reason: payload.summary,
+              source: payload.source,
+              needsYou: payload.urgency == .urgent,
+              origin: .agent("otto-proactive")
+            )
+          ])
+        }
+      }
+    )
+    Task { [weak self] in
+      await bus.setHandler { [weak self] event in
+        await self?.handleAmbientEvent(event)
+      }
     }
   }
 
@@ -207,8 +248,164 @@ public final class ProactiveRuntime {
     let inventory = await services.proactiveAutoTapInventory(reader: readerBox)
     let report = await autoTap.reconcile(inventory, now: clock())
     lastAutoTap = report
+    await syncAmbientGitWatchers()
     return report
   }
+
+  /// Keeps `ambientBus` file-system watchers aligned with enabled local Git watchers.
+  func syncAmbientGitWatchers() async {
+    guard let services else { return }
+    let gitPaths = await services.proactiveWatchers.watchers
+      .filter { $0.kind == .gitWorkspace && $0.enabled }
+      .compactMap(\.config.target)
+    await ambientBus.syncWatchedGitRepositories(gitPaths)
+  }
+
+  /// Pushes an ambient event (webhook, Slack/Discord, agent completion, Git change) directly
+  /// into Proactive without waiting for the 60s polling loop.
+  public func emitAmbientEvent(_ event: AmbientProactiveEvent) async {
+    await ambientBus.setHandler { [weak self] incoming in
+      await self?.handleAmbientEvent(incoming)
+    }
+    await ambientBus.emit(event)
+  }
+
+  /// Handles one ambient event from `ambientBus`.
+  func handleAmbientEvent(_ event: AmbientProactiveEvent) async {
+    let now = clock()
+    guard let services, await policy.policy.isActive(at: now) else { return }
+    switch event {
+    case .gitCommitOrBranchChange(let repoPath, _):
+      let normalized = AmbientEventBus.normalizePath(repoPath)
+      let matching = await services.proactiveWatchers.watchers.filter { watcher in
+        guard watcher.kind == .gitWorkspace, watcher.enabled, let target = watcher.config.target
+        else { return false }
+        return AmbientEventBus.normalizePath(target) == normalized
+      }
+      var raised: [ProactiveSignal] = []
+      for watcher in matching {
+        raised += (try? await engine.runWatcher(id: watcher.id, now: now)) ?? []
+      }
+      let live = await stillWatched(raised, now: now)
+      guard !live.isEmpty else { return }
+      let report = await process(live, now: now)
+      if report.suggestionsAdded > 0 || report.merged > 0 { noteChange() }
+
+    case .webhookReceived(let slug, let summary, let payloadDigest):
+      let signal = ProactiveSignal(
+        watcherID: Self.ambientWatcherID,
+        kind: .connectorPoll,
+        title: "Webhook /\(slug) received",
+        summary: ProactiveSanitizer.redact(summary),
+        urgency: .normal,
+        fingerprint: "ambient:webhook:\(slug):\(payloadDigest ?? String(Int(now.timeIntervalSince1970)))",
+        detectedAt: now,
+        metadata: [
+          "source": "Webhook · /\(slug)",
+          ProactiveSignal.untrustedKey: "true",
+          ProactiveSignal.promptKey:
+            "Review webhook /\(slug) payload summary and recommend next steps: \(ProactiveSanitizer.fence(summary, source: "Webhook", limit: 240))",
+        ],
+        sourceConnector: "Webhook",
+        confidenceScore: 0.72
+      )
+      let report = await process([signal], now: now)
+      if report.suggestionsAdded > 0 || report.merged > 0 { noteChange() }
+
+    case .messagingActivity(let channel, let source, let summary, let author):
+      let cleanChannel = ProactiveSanitizer.clean(channel, limit: 60)
+      let cleanSource = ProactiveSanitizer.clean(source, limit: 40)
+      var metadata: [String: String] = [
+        "source": cleanSource,
+        "channel": cleanChannel,
+        ProactiveSignal.untrustedKey: "true",
+        ProactiveSignal.promptKey:
+          "Review this update in \(cleanSource) #\(cleanChannel) and tell me whether it needs action: \(ProactiveSanitizer.fence(summary, source: cleanSource, limit: 240))",
+      ]
+      if let author, !author.isEmpty {
+        metadata["author"] = ProactiveSanitizer.clean(author, limit: 60)
+      }
+      let signal = ProactiveSignal(
+        watcherID: Self.ambientWatcherID,
+        kind: .connectorPoll,
+        title: "\(cleanSource) #\(cleanChannel) activity",
+        summary: ProactiveSanitizer.fence(summary, source: cleanSource, limit: 280),
+        urgency: .normal,
+        fingerprint: "ambient:msg:\(cleanSource.lowercased()):\(cleanChannel.lowercased()):\(ProactiveWatcherEngine.digest([summary]) ?? "0")",
+        detectedAt: now,
+        metadata: metadata,
+        sourceConnector: cleanSource,
+        confidenceScore: 0.70
+      )
+      let report = await process([signal], now: now)
+      if report.suggestionsAdded > 0 || report.merged > 0 { noteChange() }
+
+    case .agentRunCompleted(let nodeID, let agentName, let summary, let projectID):
+      let label = agentName ?? "Agent"
+      let signal = ProactiveSignal(
+        watcherID: Self.ambientWatcherID,
+        kind: .macWake,
+        title: "\(label) finished a run",
+        summary: ProactiveSanitizer.redact(String(summary.prefix(280))),
+        urgency: .normal,
+        fingerprint: "ambient:agent:\(nodeID.uuidString.lowercased()):\(Int(now.timeIntervalSince1970))",
+        detectedAt: now,
+        metadata: [
+          "source": label,
+          "nodeID": nodeID.uuidString,
+          ProactiveSignal.promptKey: "Review the completed output from \(label): \(String(summary.prefix(400)))",
+        ],
+        projectID: projectID,
+        confidenceScore: 0.75
+      )
+      let report = await process([signal], now: now)
+      if report.suggestionsAdded > 0 || report.merged > 0 { noteChange() }
+
+    case .calendarBoundary(let connectorID, let eventID, let title, let isStartingSoon):
+      let cleanTitle = ProactiveSanitizer.clean(title, limit: 100)
+      let phase = isStartingSoon ? "upcoming" : "ended"
+      let signal = ProactiveSignal(
+        watcherID: Self.ambientWatcherID,
+        kind: .calendarUpcoming,
+        title: isStartingSoon ? "\(cleanTitle) starts soon" : "\(cleanTitle) just ended",
+        summary: isStartingSoon
+          ? "\(cleanTitle) is starting soon. Otto can prepare a brief."
+          : "\(cleanTitle) just ended. Capture follow-ups while fresh.",
+        urgency: isStartingSoon ? .urgent : .normal,
+        fingerprint: "calendar:\(connectorID):\(phase):\(eventID)",
+        detectedAt: now,
+        metadata: [
+          "source": "Google Calendar",
+          "connector": connectorID,
+          "eventID": eventID,
+          "phase": phase,
+          ProactiveSignal.untrustedKey: "true",
+        ],
+        sourceConnector: "Google Calendar",
+        confidenceScore: isStartingSoon ? 0.85 : 0.78
+      )
+      let report = await process([signal], now: now)
+      if report.suggestionsAdded > 0 || report.merged > 0 { noteChange() }
+
+    case .custom(let source, let title, let summary, let urgency, let fingerprint, let projectID):
+      let signal = ProactiveSignal(
+        watcherID: Self.ambientWatcherID,
+        kind: .connectorPoll,
+        title: ProactiveSanitizer.clean(title, limit: 120),
+        summary: ProactiveSanitizer.redact(summary),
+        urgency: urgency,
+        fingerprint: fingerprint,
+        detectedAt: now,
+        metadata: ["source": ProactiveSanitizer.clean(source, limit: 60)],
+        projectID: projectID,
+        confidenceScore: urgency == .urgent ? 0.85 : 0.70
+      )
+      let report = await process([signal], now: now)
+      if report.suggestionsAdded > 0 || report.merged > 0 { noteChange() }
+    }
+  }
+
+  private static let ambientWatcherID = UUID(uuidString: "00000000-0000-0000-0000-00000000A1B2")!
 
   /// Turns watching of one source (a project, connector, repository, folder, Home card or
   /// "wake") on or off, persists it and applies it to existing watchers at once. Turning a
@@ -274,7 +471,11 @@ public final class ProactiveRuntime {
         },
       ]
     }
+    let bus = ambientBus
     Task { [weak self] in
+      await bus.setHandler { [weak self] event in
+        await self?.handleAmbientEvent(event)
+      }
       await self?.reconcileAutoTap()
       await scheduler.start()
     }
@@ -283,6 +484,8 @@ public final class ProactiveRuntime {
   func stopBackground() {
     if let scheduler { Task { await scheduler.stop() } }
     scheduler = nil
+    let bus = ambientBus
+    Task { await bus.stopAll() }
     reconcileTask?.cancel()
     reconcileTask = nil
     changeSubscriptions.removeAll()
@@ -474,6 +677,41 @@ public final class ProactiveRuntime {
         report.suppressed += 1
         continue
       }
+      // Tier-2 Silent Prep: stage ready-to-approve drafts for high-confidence suggestions.
+      var stagedReviewID: UUID?
+      if silentPrepEnabled {
+        let prepOutcome = await silentPrep.prepareIfEligible(
+          suggestion: added,
+          signals: combined,
+          powerState: powerState(),
+          now: now,
+          calendar: calendar
+        )
+        if case .staged(let reviewID, _) = prepOutcome {
+          stagedReviewID = reviewID
+        }
+      }
+      // Route to HomeBrief, SideAgentDockOverlay, or NotchIslandOverlay by interruptScore.
+      let currentPolicy = await policy.policy
+      var matchedProfileID: UUID?
+      var matchedAgentName: String?
+      if case .runPrompt(let agent, _) = added.proposedAction, let agent {
+        matchedAgentName = agent
+        let trimmed = agent.trimmingCharacters(in: CharacterSet(charactersIn: "@ "))
+        matchedProfileID = services.agentProfiles.activeProfiles.first {
+          $0.handle.caseInsensitiveCompare(trimmed) == .orderedSame
+            || $0.name.caseInsensitiveCompare(trimmed) == .orderedSame
+        }?.id
+      }
+      _ = await interruptionRouter.route(
+        suggestion: added,
+        reviewID: stagedReviewID,
+        agentName: matchedAgentName,
+        profileID: matchedProfileID,
+        quietHours: currentPolicy.quietHours,
+        now: now,
+        calendar: calendar
+      )
       // Only the new urgent signals can make a push; ones already pushed are deduplicated.
       let urgentKeys = group.signals.filter { $0.urgency == .urgent }.map(\.fingerprint)
       if added.urgency == .urgent {
@@ -571,6 +809,11 @@ extension ApplicationServices {
   /// `start()`; tests and the command line never poll unless they ask to.
   public func startProactiveBackground(interval: Duration = .seconds(60)) {
     proactive.startBackground(interval: interval)
+  }
+
+  /// Pushes an ambient event directly into the workspace's Proactive Engine.
+  public func emitProactiveAmbientEvent(_ event: AmbientProactiveEvent) async {
+    await proactive.emitAmbientEvent(event)
   }
 
   func stopProactiveBackground() {

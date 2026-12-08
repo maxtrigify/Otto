@@ -744,6 +744,20 @@ public actor ProactiveAutoTapService {
         report.unavailable.append(connector.name)
         continue
       }
+      if connector.kind == "calendar" {
+        var args = connector.defaultArguments
+        args["windowHours"] = "2"
+        args["lookbackMinutes"] = "60"
+        add(
+          ProactiveSourceKey.connector(connector.id),
+          ProactiveWatcher(
+            name: "\(connector.name) · upcoming meetings", kind: .calendarUpcoming,
+            intervalSeconds: 5 * 60,
+            config: ProactiveWatcherConfig(
+              connectorID: connector.id, toolName: tool, toolArguments: args),
+            createdAt: now, sourceConnector: connector.name))
+        continue
+      }
       add(
         ProactiveSourceKey.connector(connector.id),
         ProactiveWatcher(

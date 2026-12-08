@@ -117,8 +117,10 @@ extension ApplicationServices {
     return rule
   }
 
-  /// "Make routine": turns the suggestion into a scheduled routine. Track A's preflight runs
-  /// first; a routine that would stall on approvals nobody sees is saved switched off.
+  /// "Make routine": turns the suggestion into an event-driven routine wherever an event
+  /// trigger fits (git, connector, calendar, wake), falling back to a schedule only when no
+  /// event trigger applies. Track A's preflight runs first; a routine that would stall on
+  /// approvals nobody sees is saved switched off.
   @discardableResult
   public func promoteProactiveSuggestionToRoutine(
     id: UUID, provider: AgentProvider = .claudeCode, now: Date = .now
@@ -130,6 +132,12 @@ extension ApplicationServices {
     let blueprint = try await store.promoteToRoutineBlueprint(id: id, now: now)
     defer { proactive.noteChange() }
     let signals = await store.signals(ids: suggestion.relatedSignalIDs)
+    let watcher: ProactiveWatcher? =
+      if let watcherID = suggestion.watcherID {
+        await proactiveWatchers.watcher(id: watcherID)
+      } else {
+        nil
+      }
     let target: RoutineTarget =
       blueprint.agent.flatMap { name in
         agentProfiles.activeProfiles.first {
@@ -139,10 +147,13 @@ extension ApplicationServices {
         }
       }.map { RoutineTarget.spawnProfile(profileID: $0.id) }
       ?? .spawnProvider(provider: provider.rawValue)
+    let trigger = Self.preferredRoutineTrigger(
+      for: suggestion, blueprint: blueprint, watcher: watcher, signals: signals,
+      defaultWorkspacePath: defaultWorkspacePath)
     var routine = Routine(
       name: String(ProactiveSanitizer.clean(blueprint.name, limit: 80)),
       instruction: blueprint.prompt,
-      trigger: .schedule(cron: blueprint.cron, intervalSeconds: nil), target: target,
+      trigger: trigger, target: target,
       enabled: false)
     routine.permissionMode = defaultRoutinePermissionMode(for: routine)
     let preflight = RoutinePermissionPreflight.evaluate(routine)
@@ -152,6 +163,63 @@ extension ApplicationServices {
       .promoted, keys: ProactiveLearningLoop.keys(for: suggestion, signals: signals), now: now)
     return ProactiveRoutinePromotion(
       routine: saved, preflight: saved.preflight, enabled: saved.enabled)
+  }
+
+  /// Picks an event-driven `RoutineTrigger` for event-capable watchers (git, connector, calendar,
+  /// wake) instead of promoting to a hardcoded cron schedule.
+  nonisolated static func preferredRoutineTrigger(
+    for suggestion: ProactiveSuggestion,
+    blueprint: ProactiveRoutineBlueprint,
+    watcher: ProactiveWatcher?,
+    signals: [ProactiveSignal],
+    defaultWorkspacePath: String
+  ) -> RoutineTrigger {
+    // Honor an explicit cron when the suggestion itself proposed a scheduled routine.
+    if case .createRoutine(_, let cron, _) = suggestion.proposedAction,
+      !cron.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    {
+      return .schedule(cron: cron, intervalSeconds: nil)
+    }
+
+    let kind = suggestion.watcherKind ?? watcher?.kind ?? signals.first?.kind
+    switch kind {
+    case .gitWorkspace:
+      let rawPath =
+        watcher?.config.target
+        ?? signals.first?.metadata["path"]
+        ?? defaultWorkspacePath
+      let repoPath = URL(fileURLWithPath: (rawPath as NSString).expandingTildeInPath)
+        .standardizedFileURL.path
+      return .gitEvent(repoPath: repoPath, kinds: [.commit, .branch])
+
+    case .githubRepo:
+      return .agentEvent(types: ["proactive.github.activity"], nodeID: nil)
+
+    case .calendarUpcoming:
+      return .agentEvent(
+        types: ["proactive.calendar.upcoming", "proactive.calendar.ended"], nodeID: nil)
+
+    case .connectorPoll:
+      let connector = (suggestion.sourceConnector ?? watcher?.sourceConnector ?? "").lowercased()
+      let channel = signals.first?.metadata["channel"]?
+        .trimmingCharacters(in: CharacterSet(charactersIn: "# "))
+      let normalized = ProactiveSourceKey.normalizedServerName(
+        connector.isEmpty ? suggestion.source : connector)
+      let base = normalized.isEmpty ? "event" : normalized
+      if let channel, !channel.isEmpty {
+        let normalizedChannel = ProactiveSourceKey.normalizedServerName(channel)
+        return .agentEvent(
+          types: ["proactive.connector.\(base).\(normalizedChannel.isEmpty ? "channel" : normalizedChannel)"],
+          nodeID: nil)
+      }
+      return .agentEvent(types: ["proactive.connector.\(base)"], nodeID: nil)
+
+    case .macWake:
+      return .agentEvent(types: ["proactive.mac.wake"], nodeID: nil)
+
+    case .homeCardDelta, nil:
+      return .schedule(cron: blueprint.cron, intervalSeconds: nil)
+    }
   }
 
   /// A running bot whose handle or name matches.

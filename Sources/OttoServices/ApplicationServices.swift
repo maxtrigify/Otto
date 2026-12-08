@@ -329,6 +329,7 @@ public final class ApplicationServices: ObservableObject {
   let store: CanvasStore
   let workspacePath: String
   private var transcriptRestorationTasks: [UUID: Task<ProviderSessionStore.Harvest, Never>] = [:]
+  private var lastTranscriptPersistAt: [UUID: ContinuousClock.Instant] = [:]
   private let providerSessionHome: URL
   public var defaultWorkspacePath: String { workspacePath }
   public lazy var messaging = MessagingService(services: self)
@@ -1304,7 +1305,30 @@ public final class ApplicationServices: ObservableObject {
   }
 
   public func flushPersistence() async {
+    let encoder = JSONEncoder()
+    for snapshot in fleetStore.snapshots.values where !snapshot.transcript.isEmpty {
+      if let data = try? encoder.encode(Array(snapshot.transcript.suffix(200))) {
+        await store.saveAgentTranscriptData(data, for: snapshot.id)
+      }
+    }
     await store.flushPersistence()
+  }
+
+  private func persistAgentTranscript(_ snapshot: AgentRuntimeSnapshot, throttle: Bool = false) {
+    guard !snapshot.transcript.isEmpty else { return }
+    let now = ContinuousClock.now
+    if throttle, let last = lastTranscriptPersistAt[snapshot.id],
+      now - last < .seconds(2)
+    {
+      return
+    }
+    lastTranscriptPersistAt[snapshot.id] = now
+    let bounded = Array(snapshot.transcript.suffix(200))
+    guard let data = try? JSONEncoder().encode(bounded) else { return }
+    let nodeID = snapshot.id
+    Task { [weak self] in
+      await self?.store.saveAgentTranscriptData(data, for: nodeID)
+    }
   }
 
   private static func ottoMCPExecutablePath() -> String? {
@@ -2151,6 +2175,7 @@ public final class ApplicationServices: ObservableObject {
       snapshot.attentionReason = nil
       snapshot.childRuns = []
       fleetStore.update(snapshot)
+    persistAgentTranscript(snapshot)
     }
     runHistory[nodeID] = nil
     turnChanges[nodeID] = nil
@@ -3689,6 +3714,7 @@ public final class ApplicationServices: ObservableObject {
       }
     }
     fleetStore.update(snapshot)
+    persistAgentTranscript(snapshot)
     // After the fleet update: delivery code looks agents up in the fleet, so waking a parent
     // must not delay it.
     await completionNotifier.observe(agentID: id, state: snapshot.state)
@@ -3795,6 +3821,7 @@ public final class ApplicationServices: ObservableObject {
       else { return }
       if !showsOutput { snapshot = self.fleetStore.carryingPublishedOutput(snapshot) }
       self.fleetStore.update(snapshot)
+      self.persistAgentTranscript(snapshot, throttle: true)
       _ = try? self.updatePrivateContextProjection(
         snapshot, nodeID: agentID, debouncePersist: true)
     }
@@ -3834,7 +3861,7 @@ public final class ApplicationServices: ObservableObject {
 
   private func rehydratePersistedAgentTranscripts() async {
     let ids = store.snapshot.canvases.flatMap(\.nodes).filter {
-      $0.agentDefinition?.resumeSessionID?.isEmpty == false
+      $0.agentDefinition != nil
     }.map(\.id)
     // Channels written before they remembered sessions learn them from their live nodes.
     for node in store.snapshot.canvases.flatMap(\.nodes) {
@@ -3860,10 +3887,29 @@ public final class ApplicationServices: ObservableObject {
       fleet[nodeID]?.transcript.isEmpty != false,
       let canvas = store.snapshot.canvases.first(where: { $0.nodes.contains { $0.id == nodeID } }),
       let node = canvas.nodes.first(where: { $0.id == nodeID }),
-      let definition = node.agentDefinition,
-      let sessionID = definition.resumeSessionID, !sessionID.isEmpty
+      let definition = node.agentDefinition
     else { return }
     let canvasID = canvas.id
+
+    // 1. Prefer Otto's own provider-agnostic SQLite transcript store (`agent_transcripts`).
+    if let data = await store.loadAgentTranscriptData(for: nodeID),
+      let savedEntries = try? JSONDecoder().decode([AgentTranscriptEntry].self, from: data),
+      !savedEntries.isEmpty
+    {
+      guard fleet[nodeID]?.transcript.isEmpty != false else { return }
+      if (try? await supervisor.snapshot(agentID: node.id)) != nil { return }
+      publishRestoredTranscript(
+        savedEntries,
+        sessionID: definition.resumeSessionID,
+        node: node,
+        definition: definition,
+        canvasID: canvasID
+      )
+      return
+    }
+
+    // 2. Fallback for pre-migration / externally-updated sessions: read the provider's own file.
+    guard let sessionID = definition.resumeSessionID, !sessionID.isEmpty else { return }
     let task: Task<ProviderSessionStore.Harvest, Never>
     if let pending = transcriptRestorationTasks[nodeID] {
       task = pending
@@ -3889,8 +3935,28 @@ public final class ApplicationServices: ObservableObject {
       AgentTranscriptEntry(
         role: $0.role, kind: $0.kind, text: $0.text, detail: $0.detail, createdAt: node.createdAt)
     }
-    let lastPrompt = history.turns.last(where: { $0.role == .user })?.text
-    let result = history.turns.last(where: { $0.role == .assistant && $0.kind == .text })?.text
+    guard !transcript.isEmpty else { return }
+    publishRestoredTranscript(
+      transcript,
+      sessionID: history.sessionID ?? definition.resumeSessionID,
+      node: node,
+      definition: definition,
+      canvasID: canvasID
+    )
+    if let data = try? JSONEncoder().encode(Array(transcript.suffix(200))) {
+      await store.saveAgentTranscriptData(data, for: nodeID)
+    }
+  }
+
+  private func publishRestoredTranscript(
+    _ transcript: [AgentTranscriptEntry],
+    sessionID: String?,
+    node: OttoNode,
+    definition: AgentDefinition,
+    canvasID: UUID
+  ) {
+    let lastPrompt = transcript.last(where: { $0.role == .user })?.text
+    let result = transcript.last(where: { $0.role == .assistant && $0.kind == .text })?.text
     let state: AgentLifecycleState
     switch node.status {
     case .done: state = .done
@@ -3905,7 +3971,7 @@ public final class ApplicationServices: ObservableObject {
         executionMode: .oneShotProvider,
         state: state,
         confidence: 1,
-        providerSessionID: history.sessionID ?? definition.resumeSessionID,
+        providerSessionID: sessionID,
         result: result,
         lastPrompt: lastPrompt,
         transcript: transcript,

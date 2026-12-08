@@ -466,6 +466,54 @@ struct PermissionPromptToolTests {
     try await supervisor.stop(agentID: agentID)
   }
 
+  @Test("agent.send_input resolves pending agent.ask_user choices by option number or custom text")
+  func sendInputToolResolvesPendingAskUserChoice() async throws {
+    let supervisor = AgentSupervisor()
+    let agentID = try await spawnLongRunningOneShot(supervisor: supervisor)
+    defer { Task { try? await supervisor.stop(agentID: agentID) } }
+
+    let tool = AgentSendInputTool(supervisor: supervisor)
+    let voiceContext = ToolContext(
+      actorID: "otto-voice",
+      scopes: [.agentControl],
+      source: .voice
+    )
+
+    let firstTask = Task {
+      try await supervisor.requestChoice(
+        agentID: agentID,
+        question: "Which environment?",
+        choices: ["Staging", "Production"]
+      )
+    }
+    try await waitForState(.waitingUser, id: agentID, supervisor: supervisor)
+    #expect(await supervisor.hasPendingChoice(agentID: agentID))
+
+    let firstStatus = try await tool.call(
+      AgentInputInput(agentID: agentID, text: "2"),
+      context: voiceContext
+    )
+    #expect(try await firstTask.value == "Production")
+    #expect(firstStatus.state == .working)
+    #expect(!(await supervisor.hasPendingChoice(agentID: agentID)))
+
+    let secondTask = Task {
+      try await supervisor.requestChoice(
+        agentID: agentID,
+        question: "Any notes?",
+        choices: ["Ship now", "Hold"]
+      )
+    }
+    try await waitForState(.waitingUser, id: agentID, supervisor: supervisor)
+
+    _ = try await tool.call(
+      AgentInputInput(agentID: agentID, text: "Wait until morning"),
+      context: voiceContext
+    )
+    #expect(try await secondTask.value == "Wait until morning")
+    #expect(!(await supervisor.hasPendingChoice(agentID: agentID)))
+  }
+
   private func spawnLongRunningOneShot(supervisor: AgentSupervisor) async throws -> UUID {
     try await supervisor.spawn(
       provider: .claudeCode,

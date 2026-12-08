@@ -139,7 +139,7 @@ struct SQLiteWorkspaceStoreTests {
     let store = SQLiteWorkspaceStore(path: directory.appending(path: "workspace.sqlite").path)
 
     try await store.save(populatedWorkspace())
-    #expect(try await store.schemaVersion() == 2)
+    #expect(try await store.schemaVersion() == 3)
     let counts = try await store.normalizedCounts()
     #expect(counts.canvases == 1)
     #expect(counts.nodes == 3)
@@ -163,11 +163,38 @@ struct SQLiteWorkspaceStoreTests {
     #expect(process.terminationStatus == 0)
 
     let store = SQLiteWorkspaceStore(path: path.path)
-    #expect(try await store.schemaVersion() == 2)
+    #expect(try await store.schemaVersion() == 3)
     let expected = populatedWorkspace()
     try await store.save(expected)
     #expect(try await store.load() == expected)
     #expect(try await store.normalizedCounts() == (canvases: 1, nodes: 3))
+  }
+
+  @Test("Agent transcripts round-trip, upsert, and delete in SQLite")
+  func agentTranscriptPersistenceRoundTrip() async throws {
+    let path = FileManager.default.temporaryDirectory
+      .appending(path: "otto-transcript-\(UUID().uuidString).sqlite")
+    defer { try? FileManager.default.removeItem(at: path) }
+    let store = SQLiteWorkspaceStore(path: path.path)
+    let nodeID = UUID()
+
+    #expect(try await store.loadAgentTranscript(for: nodeID) == nil)
+
+    let firstPayload = Data(#"[{"role":"user","text":"hello"}]"#.utf8)
+    try await store.saveAgentTranscript(firstPayload, for: nodeID)
+    #expect(try await store.loadAgentTranscript(for: nodeID) == firstPayload)
+
+    // Reopening the database at schema v3 succeeds and preserves saved transcripts.
+    let reopened = SQLiteWorkspaceStore(path: path.path)
+    #expect(try await reopened.schemaVersion() == 3)
+    #expect(try await reopened.loadAgentTranscript(for: nodeID) == firstPayload)
+
+    let updatedPayload = Data(#"[{"role":"user","text":"hello"},{"role":"assistant","text":"hi"}]"#.utf8)
+    try await reopened.saveAgentTranscript(updatedPayload, for: nodeID)
+    #expect(try await reopened.loadAgentTranscript(for: nodeID) == updatedPayload)
+
+    try await reopened.deleteAgentTranscript(for: nodeID)
+    #expect(try await reopened.loadAgentTranscript(for: nodeID) == nil)
   }
 
   @Test("A newer workspace schema is rejected before writes")

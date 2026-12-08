@@ -486,14 +486,17 @@ public struct AgentRestartTool: OttoTool {
     let canvasID = try await store.resolvedCanvasID(for: context)
     let providerHome = await supervisor.accountProviderHome(
       agentID: input.agentID, provider: configuration.provider)
-    let restored = configuration.resumeSessionID.map {
-      ProviderSessionStore.restore(
-        provider: configuration.provider,
-        workingDirectory: workingDirectory,
-        sessionID: $0,
-        providerHome: providerHome
-      )
-    }
+    let savedEntries = await loadPersistedTranscriptEntries(for: input.agentID, store: store)
+    let restored: ProviderSessionStore.Harvest? =
+      savedEntries.isEmpty
+      ? configuration.resumeSessionID.map {
+        ProviderSessionStore.restore(
+          provider: configuration.provider,
+          workingDirectory: workingDirectory,
+          sessionID: $0,
+          providerHome: providerHome
+        )
+      } : nil
     _ = try await supervisor.spawnInteractive(
       adapter: adapter,
       request: AgentLaunchRequest(
@@ -508,10 +511,14 @@ public struct AgentRestartTool: OttoTool {
       id: input.agentID,
       canvasID: canvasID
     )
-    try await supervisor.restoreTranscript(
-      agentID: input.agentID,
-      turns: restored?.turns ?? []
-    )
+    if !savedEntries.isEmpty {
+      try await supervisor.restoreTranscriptEntries(agentID: input.agentID, entries: savedEntries)
+    } else {
+      try await supervisor.restoreTranscript(
+        agentID: input.agentID,
+        turns: restored?.turns ?? []
+      )
+    }
     return try await output(for: input.agentID, supervisor: supervisor)
   }
 }
@@ -1070,14 +1077,17 @@ public struct AgentSendPromptTool: OttoTool {
       profileInstructions: definition.profileInstructions
     )
     let canvasID = context.targetCanvasID ?? context.sourceCanvasID
+    let savedEntries = await loadPersistedTranscriptEntries(for: input.agentID, store: store)
     if let sessionID = definition.resumeSessionID, !sessionID.isEmpty {
-      let restored = ProviderSessionStore.restore(
-        provider: definition.provider,
-        workingDirectory: workingDirectory,
-        sessionID: sessionID,
-        providerHome: await supervisor.accountProviderHome(
-          agentID: input.agentID, provider: definition.provider)
-      )
+      let restored: ProviderSessionStore.Harvest? =
+        savedEntries.isEmpty
+        ? ProviderSessionStore.restore(
+          provider: definition.provider,
+          workingDirectory: workingDirectory,
+          sessionID: sessionID,
+          providerHome: await supervisor.accountProviderHome(
+            agentID: input.agentID, provider: definition.provider)
+        ) : nil
       _ = try await supervisor.resumeOneShot(
         adapter: adapter,
         request: request,
@@ -1085,7 +1095,12 @@ public struct AgentSendPromptTool: OttoTool {
         id: input.agentID,
         canvasID: canvasID
       )
-      try await supervisor.restoreTranscript(agentID: input.agentID, turns: restored.turns)
+      if !savedEntries.isEmpty {
+        try await supervisor.restoreTranscriptEntries(agentID: input.agentID, entries: savedEntries)
+      } else {
+        try await supervisor.restoreTranscript(
+          agentID: input.agentID, turns: restored?.turns ?? [])
+      }
     } else {
       _ = try await supervisor.spawnOneShot(
         adapter: adapter,
@@ -1093,6 +1108,9 @@ public struct AgentSendPromptTool: OttoTool {
         id: input.agentID,
         canvasID: canvasID
       )
+      if !savedEntries.isEmpty {
+        try await supervisor.restoreTranscriptEntries(agentID: input.agentID, entries: savedEntries)
+      }
     }
     return try await output(for: input.agentID, supervisor: supervisor)
   }
@@ -1171,13 +1189,16 @@ public struct AgentResumeTool: OttoTool {
     let workingDirectory = await worktreeSessions.handle(for: input.agentID)?.path ?? workspacePath
     let savedDefinition = try? await store?.requiredNode(input.agentID, context: context)
       .agentDefinition
-    let restored = ProviderSessionStore.restore(
-      provider: snapshot.provider,
-      workingDirectory: workingDirectory,
-      sessionID: sessionID,
-      providerHome: await supervisor.accountProviderHome(
-        agentID: input.agentID, provider: snapshot.provider)
-    )
+    let savedEntries = await loadPersistedTranscriptEntries(for: input.agentID, store: store)
+    let restored: ProviderSessionStore.Harvest? =
+      savedEntries.isEmpty
+      ? ProviderSessionStore.restore(
+        provider: snapshot.provider,
+        workingDirectory: workingDirectory,
+        sessionID: sessionID,
+        providerHome: await supervisor.accountProviderHome(
+          agentID: input.agentID, provider: snapshot.provider)
+      ) : nil
     _ = try await supervisor.resumeOneShot(
       adapter: adapter,
       request: AgentLaunchRequest(
@@ -1193,7 +1214,11 @@ public struct AgentResumeTool: OttoTool {
       sessionID: sessionID,
       id: input.agentID
     )
-    try await supervisor.restoreTranscript(agentID: input.agentID, turns: restored.turns)
+    if !savedEntries.isEmpty {
+      try await supervisor.restoreTranscriptEntries(agentID: input.agentID, entries: savedEntries)
+    } else {
+      try await supervisor.restoreTranscript(agentID: input.agentID, turns: restored?.turns ?? [])
+    }
     return try await output(for: input.agentID, supervisor: supervisor)
   }
 
@@ -1220,13 +1245,16 @@ public struct AgentResumeTool: OttoTool {
     }
     let workingDirectory =
       await worktreeSessions.handle(for: input.agentID)?.path ?? definition.workingDirectory
-    let restored = ProviderSessionStore.restore(
-      provider: definition.provider,
-      workingDirectory: workingDirectory,
-      sessionID: sessionID,
-      providerHome: await supervisor.accountProviderHome(
-        agentID: input.agentID, provider: definition.provider)
-    )
+    let savedEntries = await loadPersistedTranscriptEntries(for: input.agentID, store: store)
+    let restored: ProviderSessionStore.Harvest? =
+      savedEntries.isEmpty
+      ? ProviderSessionStore.restore(
+        provider: definition.provider,
+        workingDirectory: workingDirectory,
+        sessionID: sessionID,
+        providerHome: await supervisor.accountProviderHome(
+          agentID: input.agentID, provider: definition.provider)
+      ) : nil
     _ = try await supervisor.resumeOneShot(
       adapter: adapter,
       request: AgentLaunchRequest(
@@ -1242,7 +1270,11 @@ public struct AgentResumeTool: OttoTool {
       sessionID: sessionID,
       id: input.agentID
     )
-    try await supervisor.restoreTranscript(agentID: input.agentID, turns: restored.turns)
+    if !savedEntries.isEmpty {
+      try await supervisor.restoreTranscriptEntries(agentID: input.agentID, entries: savedEntries)
+    } else {
+      try await supervisor.restoreTranscript(agentID: input.agentID, turns: restored?.turns ?? [])
+    }
     return try await output(for: input.agentID, supervisor: supervisor)
   }
 
@@ -1344,14 +1376,17 @@ public struct AgentGetOutputTool: OttoTool {
 public struct AgentSendInputTool: OttoTool {
   public static let definition = agentControlDefinition(
     name: "agent.send_input",
-    description: "Sends approval or interactive input to an existing agent PTY."
+    description:
+      "Answers a pending agent.ask_user question card (by text or 1-based option number) or sends approval/interactive input to an existing agent PTY."
   )
   private let supervisor: AgentSupervisor
   public init(supervisor: AgentSupervisor) { self.supervisor = supervisor }
   public func call(_ input: AgentInputInput, context: ToolContext) async throws
     -> AgentStatusOutput
   {
-    try await supervisor.sendInput(agentID: input.agentID, text: input.text)
+    if !(try await supervisor.resolvePendingChoiceInput(agentID: input.agentID, text: input.text)) {
+      try await supervisor.sendInput(agentID: input.agentID, text: input.text)
+    }
     return try await output(for: input.agentID, supervisor: supervisor)
   }
 }
@@ -1592,6 +1627,18 @@ private func validateExecutionStrategy(
     throw ToolRegistryError.invalidInput(
       "\(provider.rawValue) supports these execution strategies: \(supported)")
   }
+}
+
+private func loadPersistedTranscriptEntries(
+  for nodeID: UUID,
+  store: CanvasStore?
+) async -> [AgentTranscriptEntry] {
+  guard let data = await store?.loadAgentTranscriptData(for: nodeID),
+    let entries = try? JSONDecoder().decode([AgentTranscriptEntry].self, from: data)
+  else {
+    return []
+  }
+  return entries
 }
 
 private func isGitRepository(_ path: String) -> Bool {

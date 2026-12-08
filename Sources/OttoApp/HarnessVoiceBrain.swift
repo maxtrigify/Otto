@@ -30,6 +30,9 @@ actor HarnessVoiceBrain: LocalVoiceThinking {
 
   private var bridge: LocalToolBridge?
   private var sessionID: String?
+  /// Turns sent before the harness reported a resumable `sessionID` (for instance, when the user
+  /// added a second step while the first was still starting). Prepended until a session exists.
+  private var unsavedUserTurns: [String] = []
   private var process: Process?
   /// Raised for each request and each interruption, so a superseded run's words are dropped.
   private var turn = 0
@@ -103,9 +106,22 @@ actor HarnessVoiceBrain: LocalVoiceThinking {
     let current = turn
     stopProcess()
     guard let bridge else { return }
+    let prompt: String
+    if sessionID == nil {
+      prompt = Self.promptWithUnsavedTurns(text, priorTurns: unsavedUserTurns)
+      let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty {
+        unsavedUserTurns.append(trimmed)
+        if unsavedUserTurns.count > 10 {
+          unsavedUserTurns.removeFirst(unsavedUserTurns.count - 10)
+        }
+      }
+    } else {
+      prompt = text
+    }
     let request = AgentLaunchRequest(
       workspacePath: workspace.path,
-      prompt: text,
+      prompt: prompt,
       model: model,
       // A spoken reply is wanted in seconds, and deliberating is what makes Codex slow.
       effort: provider == .codex ? "low" : nil,
@@ -202,9 +218,16 @@ actor HarnessVoiceBrain: LocalVoiceThinking {
     return environment
   }
 
+  static func promptWithUnsavedTurns(_ text: String, priorTurns: [String]) -> String {
+    let turns = priorTurns.map { VoiceShortTermMemory.Turn(role: .user, text: $0) }
+    guard let prefix = VoiceShortTermMemory.conversationPrefix(from: turns) else { return text }
+    return prefix + "\n\nCurrent request:\n" + text
+  }
+
   private func remember(session id: String, turn: Int) {
     guard turn == self.turn else { return }
     sessionID = id
+    unsavedUserTurns.removeAll()
   }
 
   private func deliver(_ event: LocalVoiceBrainEvent, turn: Int) {

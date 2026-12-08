@@ -28,7 +28,7 @@ public enum ProactiveWatcherKind: String, Codable, Sendable, CaseIterable {
   case homeCardDelta
   /// The Mac waking or the user returning after a long time away.
   case macWake
-  /// A meeting starting soon. Reserved; v1 has no checker for it.
+  /// A meeting starting soon (T-15m) or just ended (T+5m).
   case calendarUpcoming
   /// New items from a connected integration, read with a read-only tool and diffed by hash.
   case connectorPoll

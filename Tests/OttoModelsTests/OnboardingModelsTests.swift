@@ -116,13 +116,14 @@ struct FirstRunWelcomeTests {
     #expect(OttoCommunity.discordInviteURL.host == "discord.gg")
   }
 
-  @Test("The tour opens with an offer, covers each part of Otto, and ends on the checklist")
+  @Test("The tour starts on the composer, covers the five updated surfaces, and ends on spaces")
   func tour() {
     let steps = HomeTourCatalog.steps
-    #expect(steps.first?.target == nil)
-    #expect(steps.last?.target == .gettingStarted)
+    #expect(steps.count == 5)
+    #expect(steps.first?.target == .composer)
+    #expect(steps.last?.target == .spaceSwitcher)
     #expect(Set(steps.map(\.id)).count == steps.count)
-    for id in ["memory", "spaces", "kinds", "workspaces", "accounts"] {
+    for id in ["ask", "rail", "kinds", "usageAndDock", "spaces"] {
       #expect(steps.contains { $0.id == id })
     }
   }

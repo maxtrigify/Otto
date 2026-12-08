@@ -141,9 +141,70 @@ public enum ProviderSessionStore {
         workingDirectory: workingDirectory,
         sessionID: sessionID
       )
-    case .openAI, .cursor, .grok, .hermes, .kimi, .openCode, .pi, .antigravity, .shell:
+    case .antigravity:
+      return parseAntigravitySession(
+        sessionID: sessionID, home: home, providerHome: providerHome)
+    case .openAI, .cursor, .grok, .hermes, .kimi, .openCode, .pi, .shell:
       return Harvest()
     }
+  }
+
+  // MARK: - Antigravity
+
+  /// Antigravity stores per-conversation JSONL logs under
+  /// `~/.gemini/antigravity/brain/<sessionID>/.system_generated/logs/transcript.jsonl`.
+  static func parseAntigravitySession(
+    sessionID: String,
+    home: URL = FileManager.default.homeDirectoryForCurrentUser,
+    providerHome: URL? = nil
+  ) -> Harvest {
+    let base = providerHome ?? home.appending(path: ".gemini/antigravity")
+    let logsDir = base.appending(path: "brain/\(sessionID)/.system_generated/logs")
+    let compact = logsDir.appending(path: "transcript.jsonl")
+    let full = logsDir.appending(path: "transcript_full.jsonl")
+    let file: URL
+    if FileManager.default.fileExists(atPath: compact.path) {
+      file = compact
+    } else if FileManager.default.fileExists(atPath: full.path) {
+      file = full
+    } else {
+      return Harvest()
+    }
+
+    var turns: [Turn] = []
+    for object in jsonLines(of: file) {
+      guard let type = object["type"] as? String else { continue }
+      switch type {
+      case "USER_INPUT":
+        if let source = object["source"] as? String, source != "USER_EXPLICIT" { continue }
+        guard let raw = object["content"] as? String else { continue }
+        let text = cleanAntigravityUserText(raw)
+        guard !text.isEmpty else { continue }
+        let turn = Turn(role: .user, text: text)
+        if turns.last != turn { turns.append(turn) }
+      case "PLANNER_RESPONSE":
+        guard let raw = object["content"] as? String else { continue }
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { continue }
+        let turn = Turn(role: .assistant, text: text)
+        if turns.last != turn { turns.append(turn) }
+      default:
+        continue
+      }
+    }
+    return Harvest(sessionID: turns.isEmpty ? nil : sessionID, turns: turns)
+  }
+
+  private static func cleanAntigravityUserText(_ raw: String) -> String {
+    var text = raw
+    if let start = text.range(of: "<USER_REQUEST>"),
+      let end = text.range(of: "</USER_REQUEST>", range: start.upperBound..<text.endIndex)
+    {
+      text = String(text[start.upperBound..<end.lowerBound])
+    } else if let metaStart = text.range(of: "<ADDITIONAL_METADATA>") {
+      text = String(text[..<metaStart.lowerBound])
+    }
+    return text.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
   // MARK: - Claude Code

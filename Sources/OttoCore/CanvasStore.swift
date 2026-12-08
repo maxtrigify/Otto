@@ -690,4 +690,21 @@ public final class CanvasStore: ObservableObject {
       }
     }
   }
+
+  // MARK: - Persisted agent transcripts
+
+  public func saveAgentTranscriptData(_ data: Data, for nodeID: UUID) async {
+    guard !persistenceWritesBlocked, !isAwaitingRestore, let persistence else { return }
+    try? await persistence.saveAgentTranscript(data, for: nodeID)
+  }
+
+  public func loadAgentTranscriptData(for nodeID: UUID) async -> Data? {
+    guard let persistence else { return nil }
+    return try? await persistence.loadAgentTranscript(for: nodeID)
+  }
+
+  public func deleteAgentTranscriptData(for nodeID: UUID) async {
+    guard !persistenceWritesBlocked, !isAwaitingRestore, let persistence else { return }
+    try? await persistence.deleteAgentTranscript(for: nodeID)
+  }
 }

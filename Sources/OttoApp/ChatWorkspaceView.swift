@@ -2032,22 +2032,18 @@ struct ChatWorkspaceView: View {
           if showingWorkPanel { showingAgentDetails = false }
         }
       } label: {
-        HStack(spacing: 5) {
-          Image(systemName: "sidebar.right")
-            .font(.system(size: 11, weight: .semibold))
-          Text(showingWorkPanel ? "Hide panel" : "Side panel")
-            .font(.ottoDisplay(11).weight(.medium))
-        }
-        .foregroundStyle(showingWorkPanel ? palette.paper : palette.muted)
-        .padding(.horizontal, 8)
-        .frame(height: 24)
-        .background(
-          showingWorkPanel ? palette.paper.opacity(0.14) : palette.paper.opacity(0.05),
-          in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-        )
-        .contentShape(Rectangle())
+        Image(systemName: "sidebar.right")
+          .font(.system(size: 12, weight: .semibold))
+          .foregroundStyle(showingWorkPanel ? palette.paper : palette.muted)
+          .frame(width: 26, height: 24)
+          .background(
+            showingWorkPanel ? palette.paper.opacity(0.14) : palette.paper.opacity(0.05),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+          )
+          .contentShape(Rectangle())
       }
       .buttonStyle(.plain)
+      .accessibilityLabel(showingWorkPanel ? "Hide side panel" : "Side panel")
       .help(showingWorkPanel ? "Hide side work panel" : "Open side panel (Browser, Files, Terminal, Settings)")
     }.padding(.horizontal, 16).padding(.vertical, 8)
   }

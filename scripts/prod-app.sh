@@ -28,7 +28,12 @@ fi
 checkout_path=${OTTO_PROD_CHECKOUT_PATH:-${MUSE_PROD_CHECKOUT_PATH:-$default_checkout_path}}
 scratch_path=${OTTO_PROD_SCRATCH_PATH:-${MUSE_PROD_SCRATCH_PATH:-$default_scratch_path}}
 lock_directory=${OTTO_PROD_LOCK_DIRECTORY:-${MUSE_PROD_LOCK_DIRECTORY:-/tmp/otto-prod-build-$UID.lock}}
-version=${OTTO_VERSION:-${MUSE_VERSION:-0.1.0}}
+default_version=$(
+  /usr/bin/git -C "$repository_root" tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname 2>/dev/null \
+    | /usr/bin/head -n 1 \
+    | /usr/bin/sed 's/^v//'
+)
+version=${OTTO_VERSION:-${MUSE_VERSION:-${default_version:-0.1.0}}}
 local_identity_name="Otto Local Development"
 # Identity created by dev-app.sh before the rename; still used when the new one is absent.
 legacy_identity_name="Muse Local Development"

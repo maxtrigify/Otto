@@ -1,7 +1,7 @@
 import OttoModels
 import SwiftUI
 
-struct SidebarGroupHeaderView: View {
+struct SidebarGroupHeaderView: View, Equatable {
   @Environment(\.ottoPalette) private var palette
   @Environment(\.ottoMotion) private var motion
   let title: String
@@ -10,6 +10,12 @@ struct SidebarGroupHeaderView: View {
   let toggleCollapse: () -> Void
   let addAction: () -> Void
   @State private var isHovered = false
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.title == rhs.title
+      && lhs.collapsed == rhs.collapsed
+      && lhs.addHelp == rhs.addHelp
+  }
 
   var body: some View {
     HStack(spacing: 4) {
@@ -55,7 +61,7 @@ struct SidebarGroupHeaderView: View {
   }
 }
 
-struct SidebarSessionRowView: View {
+struct SidebarSessionRowView: View, Equatable {
   @Environment(\.ottoPalette) private var palette
   let node: OttoNode
   let active: Bool
@@ -71,6 +77,19 @@ struct SidebarSessionRowView: View {
   var onMoveDown: (() -> Void)? = nil
   let onClose: () -> Void
   @State private var isHovered = false
+
+  nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.node.id == rhs.node.id
+      && lhs.node.displayName == rhs.node.displayName
+      && lhs.node.declaredAgentProvider == rhs.node.declaredAgentProvider
+      && lhs.node.status == rhs.node.status
+      && lhs.active == rhs.active
+      && lhs.preview == rhs.preview
+      && lhs.statusLabel == rhs.statusLabel
+      && lhs.avatarSize == rhs.avatarSize
+      && lhs.canMoveUp == rhs.canMoveUp
+      && lhs.canMoveDown == rhs.canMoveDown
+  }
 
   var body: some View {
     HStack(spacing: 4) {

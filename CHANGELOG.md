@@ -4,7 +4,27 @@ All notable changes to Otto (called Muse before 0.2.0) are documented here. Each
 published verbatim as the in-app update notes and on the download site, so write for users:
 lead with what they can now do, not how it was implemented.
 
-## Unreleased
+## 0.2.22 — 2026-12-08
+
+### New
+
+- **Side Agent Dock and 6-mode Notch Island.** Pin your favorite bots to a floating Side Agent Dock on the left or right edge of your screen for one-click mini-chats over any app, complete with live thinking dots, unread badges, Markdown tables/code, and a Results Shelf for finished work. The top-center Notch Island surfaces urgent approvals, questions, and active work in six priority modes. Customize or hide both anytime from **Settings → Agent Dock** (or right-click the dock).
+- **Zero-Cron Proactive Agents.** Otto now reacts to real events instead of waiting for manual schedules: an always-on ambient event bus watches upcoming calendar meetings (T-15m prep and T-4m urgent links), Git activity, and connected feeds, silently prepares high-confidence drafts in the background, and routes interruptions to the right surface (Home brief, Side Dock, or Notch Island) while respecting quiet hours and deep focus.
+- **Live Provider Usage Rings.** Hover the circular rings at the bottom-left of the sidebar rail to see live quota and reset countdowns for Claude, ChatGPT/Codex, and Antigravity.
+- **Redesigned 3-step onboarding and New Agent Studio.** First-run setup now walks through welcoming, provider sign-in, and permissions (picking right back up if macOS requires a restart for Screen Recording), and hiring a bot opens a full-canvas studio with role templates including Chief (CEO), split provider/model pickers, and per-space Space Context.
+- **Chat history now persists across every provider.** Otto stores conversation transcripts in its own local database (with automatic recovery from existing Claude, Codex, and Antigravity logs), so Antigravity and other bots keep their full chat history across restarts, updates, and model switches.
+
+### Improved
+
+- **Faster streaming, smoother UI, and lower token cost.** Long replies stream with incremental Markdown block caching, chat composers run on native text views, Anthropic sessions use prompt caching, long conversations guard against runaway compaction loops, and background updates now appear as a quiet top-right toast instead of a blocking modal.
+- **Cleaner workspace chrome.** Home and Spaces sit in a slim left rail with drag-and-drop folders, routine trigger prompts collapse into a single divider pill, and the side work panel toggle is a compact icon button.
+
+### Fixed
+
+- **Desktop control CLI install handles stale Homebrew indices and shows inline progress/errors.** Clicking Install for `agent-desktop` now automatically retries with Homebrew update if the local formula index is out of date, captures full error output, and shows progress or failure details directly on the install row (issue #149).
+- **Voice and agents can now answer pending question cards via `agent.send_input`.** Answering a waiting agent's multiple-choice card by option number (such as "1") or text now resolves the parked `agent.ask_user` prompt instead of silently leaving the agent stuck waiting (issue #152).
+- **Voice can see text and pastes in an open chat composer.** When you paste or type a message into a session or bot chat and ask voice to check it before sending, voice now reads the unsent composer text, pasted chips and attached images alongside the conversation (issue #156).
+- **Voice remembers earlier instructions across steps and brief pauses.** Multi-step voice requests where an earlier step did not trigger a tool call now carry forward into the next step, and switching voice off and back on within 45 minutes keeps the recent conversation instead of starting blank (issue #175).
 
 ## 0.2.21 — 2026-12-05
 

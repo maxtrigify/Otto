@@ -267,7 +267,10 @@ public final class RoutineStore: ObservableObject {
       else { throw RoutineStoreError.invalid("Webhook slug is invalid") }
     case .agentEvent(let types, _):
       guard !types.isEmpty else { throw RoutineStoreError.invalid("Select an agent event") }
-    case .slackMessage, .discordMessage, .gitEvent:
+    case .gitEvent(let repoPath, let kinds):
+      guard !repoPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !kinds.isEmpty
+      else { throw RoutineStoreError.invalid("Git event requires a repository path and event kind") }
+    case .slackMessage, .discordMessage:
       throw RoutineStoreError.invalid("This trigger is not available yet")
     }
     let encoded = String(decoding: try JSONEncoder().encode(routine), as: UTF8.self).lowercased()

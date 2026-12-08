@@ -283,7 +283,10 @@ struct HarnessTests {
       ])
     let firstBody = try backend.requestBody(for: request)
     let first = try #require(JSONSerialization.jsonObject(with: firstBody) as? [String: Any])
-    #expect(first["system"] as? String == "authoritative system")
+    let firstSystem = try #require(first["system"] as? [[String: Any]])
+    #expect(firstSystem.first?["type"] as? String == "text")
+    #expect(firstSystem.first?["text"] as? String == "authoritative system")
+    #expect((firstSystem.first?["cache_control"] as? [String: Any])?["type"] as? String == "ephemeral")
     #expect((first["thinking"] as? [String: Any])?["type"] as? String == "adaptive")
     #expect((first["output_config"] as? [String: Any])?["effort"] as? String == "high")
     let tools = try #require(first["tools"] as? [[String: Any]])
@@ -304,7 +307,12 @@ struct HarnessTests {
         providerContinuation: response.providerContinuation))
     let continuation = try #require(
       JSONSerialization.jsonObject(with: continuationBody) as? [String: Any])
-    #expect(continuation["system"] as? String == "revised authoritative system")
+    let continuationSystem = try #require(continuation["system"] as? [[String: Any]])
+    #expect(continuationSystem.first?["type"] as? String == "text")
+    #expect(continuationSystem.first?["text"] as? String == "revised authoritative system")
+    #expect(
+      (continuationSystem.first?["cache_control"] as? [String: Any])?["type"] as? String
+        == "ephemeral")
     let messages = try #require(continuation["messages"] as? [[String: Any]])
     #expect(messages.map { $0["role"] as? String } == ["user", "assistant", "user"])
     let resultBlocks = try #require(messages.last?["content"] as? [[String: Any]])

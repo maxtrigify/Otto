@@ -25,6 +25,10 @@ enum SideAgentDockPreferences {
   static var edge: SideDockEdge {
     SideDockEdge(rawValue: UserDefaults.standard.string(forKey: edgeKey) ?? "") ?? .right
   }
+
+  static var verticalOffset: CGFloat {
+    CGFloat(UserDefaults.standard.double(forKey: verticalOffsetKey))
+  }
 }
 
 struct SideDockSeat: Identifiable, Equatable {
@@ -48,14 +52,28 @@ struct SideDockInlineQuestion: Equatable {
   let placeholder: String
 }
 
+struct SideDockFinishedResult: Identifiable, Equatable {
+  let id: UUID
+  let seatID: UUID
+  let agentName: String
+  let colorHex: String
+  let accessory: BotFamily.Accessory
+  let title: String
+  let summary: String
+  let createdAt: Date
+  var isProactive: Bool = false
+}
+
 @MainActor
 final class SideAgentDockState: ObservableObject {
   @Published var seats: [SideDockSeat] = []
   @Published var unpinnedSeats: [SideDockSeat] = []
   @Published var edge: SideDockEdge = SideAgentDockPreferences.edge
+  @Published var verticalOffset: CGFloat = SideAgentDockPreferences.verticalOffset
   @Published var openSeatID: UUID?
   @Published var isPinned = false
   @Published var showingAddPopover = false
+  @Published var finishedResults: [SideDockFinishedResult] = []
   @Published var messages: [SideDockChatMessage] = []
   @Published var inlineQuestion: SideDockInlineQuestion?
   @Published var inlineAnswerDraft = ""
@@ -133,14 +151,22 @@ final class SideAgentDockController: NSObject {
   private var activeObserver: NSObjectProtocol?
   private var resignObserver: NSObjectProtocol?
   private var screenObserver: NSObjectProtocol?
+  private var proactiveAmbientObserver: NSObjectProtocol?
 
   private var workingProfileIDs: Set<UUID> = []
   private var unreadCounts: [UUID: Int] = [:]
+  private var resultFadeTasks: [UUID: Task<Void, Never>] = [:]
+  private var resultRemainingSeconds: [UUID: TimeInterval] = [:]
+  private var resultFadeStartedAt: [UUID: Date] = [:]
+  private var dragStartMouseY: CGFloat?
+  private var dragStartVerticalOffset: CGFloat = 0
 
   private let closedWidth: CGFloat = 68
+  private let shelfWidth: CGFloat = 316
   private let drawerWidth: CGFloat = 500
   private let popoverWidth: CGFloat = 350
   private let drawerHeight: CGFloat = 608
+  private let resultFadeDuration: TimeInterval = 8.0
 
   func start(services: ApplicationServices, store: CanvasStore) {
     self.services = services
@@ -170,6 +196,17 @@ final class SideAgentDockController: NSObject {
         object: nil, queue: .main
       ) { [weak self] _ in
         Task { @MainActor in self?.syncLiveState() }
+      }
+    }
+    if proactiveAmbientObserver == nil {
+      proactiveAmbientObserver = NotificationCenter.default.addObserver(
+        forName: .ottoProactiveAmbient,
+        object: nil, queue: .main
+      ) { [weak self] notification in
+        let payload =
+          notification.userInfo?[ProactiveSurfacePayload.userInfoKey] as? ProactiveSurfacePayload
+        guard let payload else { return }
+        Task { @MainActor in self?.handleProactiveAmbient(payload) }
       }
     }
     syncLiveState()
@@ -233,6 +270,16 @@ final class SideAgentDockController: NSObject {
         workingProfileIDs.remove(profile.id)
         if wasWorking && profile.id != viewingInDock && profile.id != viewingInApp {
           unreadCounts[profile.id, default: 0] += 1
+          let summary = Self.finishedSummary(snapshot: snapshot, fallbackPreview: entry.preview)
+          pushFinishedResult(
+            seatID: profile.id,
+            agentName: profile.name,
+            colorHex: colorHex,
+            accessory: accessory,
+            title: "\(profile.name) finished",
+            summary: summary,
+            isProactive: false
+          )
         }
       }
 
@@ -327,6 +374,7 @@ final class SideAgentDockController: NSObject {
 
   func toggleSeat(_ seatID: UUID) {
     state.showingAddPopover = false
+    dismissResults(forSeatID: seatID)
     if state.openSeatID == seatID {
       closeChat()
     } else {
@@ -401,9 +449,18 @@ final class SideAgentDockController: NSObject {
     if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
     if let resignObserver { NotificationCenter.default.removeObserver(resignObserver) }
     if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
+    if let proactiveAmbientObserver {
+      NotificationCenter.default.removeObserver(proactiveAmbientObserver)
+    }
     activeObserver = nil
     resignObserver = nil
     screenObserver = nil
+    proactiveAmbientObserver = nil
+    for task in resultFadeTasks.values { task.cancel() }
+    resultFadeTasks.removeAll()
+    resultRemainingSeconds.removeAll()
+    resultFadeStartedAt.removeAll()
+    state.finishedResults = []
     stateCancellable = nil
     profilesCancellable = nil
     fleetCancellable = nil
@@ -456,6 +513,28 @@ final class SideAgentDockController: NSObject {
         self?.closeChat()
         NSApp.activate(ignoringOtherApps: true)
         NSApp.windows.first(where: { $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
+      },
+      onTapResult: { [weak self] result in
+        guard let self else { return }
+        self.dismissResult(id: result.id)
+        if self.state.openSeatID != result.seatID {
+          self.toggleSeat(result.seatID)
+        }
+      },
+      onDismissResult: { [weak self] id in
+        self?.dismissResult(id: id)
+      },
+      onHoverResult: { [weak self] id, hovering in
+        self?.setResultHover(id: id, isHovering: hovering)
+      },
+      onDragStart: { [weak self] in
+        self?.beginVerticalDrag()
+      },
+      onDragChanged: { [weak self] in
+        self?.updateVerticalDrag()
+      },
+      onDragEnded: { [weak self] in
+        self?.endVerticalDrag()
       }
     )
     let host = NSHostingView(rootView: root)
@@ -504,12 +583,19 @@ final class SideAgentDockController: NSObject {
     let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
     let isChatOpen = state.openSeatID != nil
     let isPopoverOpen = state.showingAddPopover
-    let width = isChatOpen ? drawerWidth : (isPopoverOpen ? popoverWidth : closedWidth)
+    let hasResults = !isChatOpen && !isPopoverOpen && !state.finishedResults.isEmpty
+    let width =
+      isChatOpen
+      ? drawerWidth
+      : (isPopoverOpen ? popoverWidth : (hasResults ? shelfWidth : closedWidth))
     let seatCount = max(1, state.seats.count)
-    let earHeight = CGFloat(seatCount * 50 + 126)
-    let height = isChatOpen ? min(drawerHeight, visible.height - 40) : max(earHeight, 220)
+    let earHeight = CGFloat(seatCount * 50 + 142)
+    let height = isChatOpen ? min(drawerHeight, visible.height - 40) : max(earHeight, 236)
     let x = state.edge == .right ? (visible.maxX - width) : visible.minX
-    let y = visible.midY - height / 2
+    let baseY = visible.midY - height / 2
+    let minY = visible.minY + 20
+    let maxY = max(minY, visible.maxY - height - 20)
+    let y = min(max(minY, baseY + state.verticalOffset), maxY)
     return NSRect(x: x.rounded(), y: y.rounded(), width: width, height: height)
   }
 
@@ -550,6 +636,183 @@ final class SideAgentDockController: NSObject {
       }
     }
   }
+
+  // MARK: - Finished Results Shelf & Proactive Ambient
+
+  private static func finishedSummary(
+    snapshot: AgentRuntimeSnapshot?, fallbackPreview: String
+  ) -> String {
+    if let result = snapshot?.result?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !result.isEmpty
+    {
+      return firstLine(result)
+    }
+    if let lastAssistant = snapshot?.transcript.last(where: {
+      $0.kind == .text && $0.role == .assistant
+        && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }) {
+      return firstLine(lastAssistant.text)
+    }
+    let preview = fallbackPreview.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !preview.isEmpty {
+      return firstLine(preview)
+    }
+    return "Ready to review."
+  }
+
+  private static func firstLine(_ text: String) -> String {
+    let cleaned = text
+      .replacingOccurrences(of: "\r\n", with: "\n")
+      .split(separator: "\n", omittingEmptySubsequences: true)
+      .first
+      .map(String.init) ?? text
+    return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private func handleProactiveAmbient(_ payload: ProactiveSurfacePayload) {
+    guard SideAgentDockPreferences.isEnabled else { return }
+    let targetSeat: SideDockSeat? =
+      payload.profileID.flatMap { pid in state.seats.first(where: { $0.id == pid }) }
+      ?? state.seats.first
+
+    guard let seat = targetSeat else { return }
+    if state.openSeatID != seat.id {
+      unreadCounts[seat.id, default: 0] += 1
+      pushFinishedResult(
+        seatID: seat.id,
+        agentName: payload.agentName ?? seat.name,
+        colorHex: seat.colorHex,
+        accessory: seat.accessory,
+        title: payload.title,
+        summary: Self.firstLine(payload.summary),
+        isProactive: true
+      )
+      refreshSeats()
+      reposition()
+    }
+  }
+
+  private func pushFinishedResult(
+    seatID: UUID,
+    agentName: String,
+    colorHex: String,
+    accessory: BotFamily.Accessory,
+    title: String,
+    summary: String,
+    isProactive: Bool
+  ) {
+    // Replace any existing pill for this seat so the shelf stays clean.
+    dismissResults(forSeatID: seatID)
+    let item = SideDockFinishedResult(
+      id: UUID(),
+      seatID: seatID,
+      agentName: agentName,
+      colorHex: colorHex,
+      accessory: accessory,
+      title: title,
+      summary: summary,
+      createdAt: Date(),
+      isProactive: isProactive
+    )
+    var updated = state.finishedResults
+    updated.insert(item, at: 0)
+    if updated.count > 3 {
+      let dropped = updated.dropFirst(3)
+      for old in dropped {
+        cancelFadeTimer(id: old.id)
+      }
+      updated = Array(updated.prefix(3))
+    }
+    state.finishedResults = updated
+    scheduleResultFade(id: item.id, duration: resultFadeDuration)
+    reposition()
+  }
+
+  private func scheduleResultFade(id: UUID, duration: TimeInterval) {
+    cancelFadeTimer(id: id)
+    resultRemainingSeconds[id] = duration
+    resultFadeStartedAt[id] = Date()
+    resultFadeTasks[id] = Task { [weak self] in
+      let nanos = UInt64(max(0.1, duration) * 1_000_000_000)
+      try? await Task.sleep(nanoseconds: nanos)
+      guard !Task.isCancelled else { return }
+      await MainActor.run {
+        self?.dismissResult(id: id)
+      }
+    }
+  }
+
+  private func setResultHover(id: UUID, isHovering: Bool) {
+    if isHovering {
+      if let started = resultFadeStartedAt[id], let planned = resultRemainingSeconds[id] {
+        let elapsed = Date().timeIntervalSince(started)
+        resultRemainingSeconds[id] = max(2.5, planned - elapsed)
+      }
+      resultFadeTasks[id]?.cancel()
+      resultFadeTasks[id] = nil
+      resultFadeStartedAt[id] = nil
+    } else if state.finishedResults.contains(where: { $0.id == id }) {
+      let remaining = resultRemainingSeconds[id] ?? 3.0
+      scheduleResultFade(id: id, duration: remaining)
+    }
+  }
+
+  private func dismissResult(id: UUID) {
+    cancelFadeTimer(id: id)
+    guard state.finishedResults.contains(where: { $0.id == id }) else { return }
+    state.finishedResults.removeAll(where: { $0.id == id })
+    reposition()
+  }
+
+  private func dismissResults(forSeatID seatID: UUID) {
+    let matching = state.finishedResults.filter { $0.seatID == seatID }
+    guard !matching.isEmpty else { return }
+    for item in matching { cancelFadeTimer(id: item.id) }
+    state.finishedResults.removeAll(where: { $0.seatID == seatID })
+  }
+
+  private func cancelFadeTimer(id: UUID) {
+    resultFadeTasks[id]?.cancel()
+    resultFadeTasks[id] = nil
+    resultRemainingSeconds[id] = nil
+    resultFadeStartedAt[id] = nil
+  }
+
+  // MARK: - Vertical Drag Handle
+
+  private func beginVerticalDrag() {
+    if dragStartMouseY == nil {
+      dragStartMouseY = NSEvent.mouseLocation.y
+      dragStartVerticalOffset = state.verticalOffset
+    }
+  }
+
+  private func updateVerticalDrag() {
+    if dragStartMouseY == nil {
+      beginVerticalDrag()
+    }
+    guard let startMouseY = dragStartMouseY else { return }
+    let deltaY = NSEvent.mouseLocation.y - startMouseY
+    state.verticalOffset = clampVerticalOffset(dragStartVerticalOffset + deltaY)
+    reposition()
+  }
+
+  private func endVerticalDrag() {
+    dragStartMouseY = nil
+    UserDefaults.standard.set(
+      Double(state.verticalOffset),
+      forKey: SideAgentDockPreferences.verticalOffsetKey
+    )
+  }
+
+  private func clampVerticalOffset(_ proposed: CGFloat) -> CGFloat {
+    let screen = NSScreen.main ?? NSScreen.screens.first
+    let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 875)
+    let seatCount = max(1, state.seats.count)
+    let height = max(CGFloat(seatCount * 50 + 142), 236)
+    let maxOffset = max(0, (visible.height - height) / 2 - 20)
+    return min(max(-maxOffset, proposed), maxOffset)
+  }
 }
 
 // MARK: - Side-Edge Dock + Mini-Chat Views
@@ -568,6 +831,12 @@ struct SideAgentDockRootView: View {
   let onAnswerInline: (String) -> Void
   let onSkipInline: () -> Void
   let onOpenInMain: () -> Void
+  var onTapResult: (SideDockFinishedResult) -> Void = { _ in }
+  var onDismissResult: (UUID) -> Void = { _ in }
+  var onHoverResult: (UUID, Bool) -> Void = { _, _ in }
+  var onDragStart: () -> Void = {}
+  var onDragChanged: () -> Void = {}
+  var onDragEnded: () -> Void = {}
 
   var body: some View {
     HStack(alignment: .center, spacing: 12) {
@@ -616,6 +885,15 @@ struct SideAgentDockRootView: View {
       .transition(
         .opacity.combined(
           with: .scale(scale: 0.96, anchor: state.edge == .right ? .trailing : .leading)))
+    } else if !state.finishedResults.isEmpty {
+      SideDockFinishedResultsShelfView(
+        results: state.finishedResults,
+        edge: state.edge,
+        onTap: onTapResult,
+        onDismiss: onDismissResult,
+        onHover: onHoverResult
+      )
+      .transition(.move(edge: state.edge == .right ? .trailing : .leading).combined(with: .opacity))
     }
   }
 
@@ -630,7 +908,10 @@ struct SideAgentDockRootView: View {
       onRemoveSeat: onUnpinSeat,
       onOpenSettings: onOpenSettings,
       onToggleEdge: onToggleEdge,
-      onHideDock: onHideDock
+      onHideDock: onHideDock,
+      onDragStart: onDragStart,
+      onDragChanged: onDragChanged,
+      onDragEnded: onDragEnded
     )
   }
 }
@@ -647,6 +928,12 @@ struct SideDockEarView: View {
   var onOpenSettings: () -> Void = {}
   var onToggleEdge: () -> Void = {}
   var onHideDock: () -> Void = {}
+  var onDragStart: () -> Void = {}
+  var onDragChanged: () -> Void = {}
+  var onDragEnded: () -> Void = {}
+
+  @State private var isHoveringHandle = false
+  @State private var isDraggingHandle = false
 
   var body: some View {
     VStack(spacing: 12) {
@@ -726,8 +1013,44 @@ struct SideDockEarView: View {
       }
       .buttonStyle(.plain)
       .help("Add to dock or open Dock settings")
+
+      // Subtle curved vertical drag handle at the bottom of the concave ear
+      VStack(spacing: 2.5) {
+        Capsule()
+          .fill(Color.white.opacity(isDraggingHandle ? 0.65 : (isHoveringHandle ? 0.45 : 0.22)))
+          .frame(width: 18, height: 2.5)
+        Capsule()
+          .fill(Color.white.opacity(isDraggingHandle ? 0.45 : (isHoveringHandle ? 0.30 : 0.14)))
+          .frame(width: 12, height: 2)
+      }
+      .frame(width: 34, height: 18)
+      .contentShape(Rectangle())
+      .onHover { hovering in
+        isHoveringHandle = hovering
+        if hovering {
+          NSCursor.resizeUpDown.push()
+        } else {
+          NSCursor.pop()
+        }
+      }
+      .gesture(
+        DragGesture(minimumDistance: 2)
+          .onChanged { _ in
+            if !isDraggingHandle {
+              isDraggingHandle = true
+              onDragStart()
+            }
+            onDragChanged()
+          }
+          .onEnded { _ in
+            isDraggingHandle = false
+            onDragEnded()
+          }
+      )
+      .help("Drag vertically to reposition dock")
     }
-    .padding(.vertical, 42)
+    .padding(.top, 42)
+    .padding(.bottom, 34)
     .padding(.leading, edge == .right ? 8 : 6)
     .padding(.trailing, edge == .right ? 6 : 8)
     .background {
@@ -742,6 +1065,104 @@ struct SideDockEarView: View {
       }
       Divider()
       Button("Hide dock") { onHideDock() }
+    }
+  }
+}
+
+/// Compact clickable dark result pills shown beside the dock ear when a bot finishes a turn
+/// or an ambient proactive draft arrives while its mini-chat is closed.
+private struct SideDockFinishedResultsShelfView: View {
+  let results: [SideDockFinishedResult]
+  let edge: SideDockEdge
+  let onTap: (SideDockFinishedResult) -> Void
+  let onDismiss: (UUID) -> Void
+  let onHover: (UUID, Bool) -> Void
+
+  var body: some View {
+    VStack(alignment: edge == .right ? .trailing : .leading, spacing: 8) {
+      ForEach(results) { item in
+        SideDockFinishedResultPillView(
+          item: item,
+          onTap: { onTap(item) },
+          onDismiss: { onDismiss(item.id) },
+          onHover: { hovering in onHover(item.id, hovering) }
+        )
+      }
+    }
+    .frame(width: 232)
+  }
+}
+
+private struct SideDockFinishedResultPillView: View {
+  let item: SideDockFinishedResult
+  let onTap: () -> Void
+  let onDismiss: () -> Void
+  let onHover: (Bool) -> Void
+
+  @State private var isHovering = false
+
+  var body: some View {
+    Button(action: onTap) {
+      HStack(alignment: .center, spacing: 9) {
+        OttoFace(
+          size: 22,
+          bodyColor: Color(hex: item.colorHex) ?? Color(red: 0.49, green: 0.36, blue: 1.0),
+          showsSparks: false,
+          accessory: item.accessory
+        )
+
+        VStack(alignment: .leading, spacing: 2) {
+          HStack(spacing: 5) {
+            Text(item.title)
+              .font(.ottoDisplay(12).weight(.semibold))
+              .foregroundStyle(.white)
+              .lineLimit(1)
+            if item.isProactive {
+              Circle()
+                .fill(Color(red: 0.36, green: 0.85, blue: 0.78))
+                .frame(width: 5, height: 5)
+            }
+          }
+          Text(item.summary)
+            .font(.ottoDisplay(11.5))
+            .foregroundStyle(Color.white.opacity(0.66))
+            .lineLimit(1)
+        }
+
+        Spacer(minLength: 4)
+
+        if isHovering {
+          Button(action: onDismiss) {
+            Image(systemName: "xmark")
+              .font(.system(size: 9.5, weight: .bold))
+              .foregroundStyle(Color.white.opacity(0.55))
+              .frame(width: 18, height: 18)
+              .background(Color.white.opacity(0.08), in: Circle())
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      .padding(.horizontal, 11)
+      .padding(.vertical, 9)
+      .frame(width: 232, alignment: .leading)
+      .background(
+        Color(red: 0.06, green: 0.065, blue: 0.075).opacity(0.96),
+        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+          .strokeBorder(
+            isHovering ? Color.white.opacity(0.22) : Color.white.opacity(0.11),
+            lineWidth: 1
+          )
+      )
+      .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+      .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+    .buttonStyle(.plain)
+    .onHover { hovering in
+      isHovering = hovering
+      onHover(hovering)
     }
   }
 }

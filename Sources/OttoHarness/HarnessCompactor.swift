@@ -31,13 +31,35 @@ public struct HarnessCompactor: Sendable {
     /// Compact regardless of size once this many messages are live, so the store's safety cap
     /// never drops messages that no summary covers.
     public var maximumLiveMessages: Int
+    /// Trip the compaction circuit breaker for a session after this many consecutive summariser
+    /// failures so broken compaction never loops.
+    public var maxConsecutiveFailures: Int
+    /// Hard context-window fill threshold at which compaction runs even inside the cache-TTL
+    /// cooldown guard.
+    public var urgentTriggerFraction: Double
+    /// Prompt-cache TTL in seconds (default 5 minutes). Re-compaction within 90% of this TTL is
+    /// deferred unless the session is idle or reaches `urgentTriggerFraction`.
+    public var cacheTTLSeconds: TimeInterval
+    /// Idle duration (seconds since `session.updatedAt`) after which the prompt cache is
+    /// considered cold/expiring and compaction is allowed without waiting for `urgentTriggerFraction`.
+    public var idleCompactionSeconds: TimeInterval
 
     public init(
-      triggerFraction: Double = 0.6, targetFraction: Double = 0.3, maximumLiveMessages: Int = 400
+      triggerFraction: Double = 0.6,
+      targetFraction: Double = 0.3,
+      maximumLiveMessages: Int = 400,
+      maxConsecutiveFailures: Int = 3,
+      urgentTriggerFraction: Double = 0.9,
+      cacheTTLSeconds: TimeInterval = 300,
+      idleCompactionSeconds: TimeInterval? = nil
     ) {
       self.triggerFraction = triggerFraction
       self.targetFraction = targetFraction
       self.maximumLiveMessages = max(4, maximumLiveMessages)
+      self.maxConsecutiveFailures = max(1, maxConsecutiveFailures)
+      self.urgentTriggerFraction = max(triggerFraction, min(1.0, urgentTriggerFraction))
+      self.cacheTTLSeconds = max(0, cacheTTLSeconds)
+      self.idleCompactionSeconds = max(0, idleCompactionSeconds ?? (self.cacheTTLSeconds * 0.9))
     }
   }
 
@@ -48,9 +70,25 @@ public struct HarnessCompactor: Sendable {
   }
 
   public let policy: Policy
+  private let circuitBreaker = CircuitBreaker()
 
   public init(policy: Policy = Policy()) {
     self.policy = policy
+  }
+
+  /// Returns whether the compaction circuit breaker has tripped for `sessionID`.
+  public func isCircuitOpen(for sessionID: String) -> Bool {
+    circuitBreaker.consecutiveFailures(for: sessionID) >= policy.maxConsecutiveFailures
+  }
+
+  /// Number of consecutive compaction summariser failures recorded for `sessionID`.
+  public func consecutiveFailures(for sessionID: String) -> Int {
+    circuitBreaker.consecutiveFailures(for: sessionID)
+  }
+
+  /// Resets the compaction circuit breaker for `sessionID`.
+  public func resetCircuitBreaker(for sessionID: String) {
+    circuitBreaker.reset(for: sessionID)
   }
 
   /// A deliberately pessimistic count (about 3.5 bytes per token): overestimating only compacts a
@@ -91,15 +129,34 @@ public struct HarnessCompactor: Sendable {
     force: Bool = false,
     backend: any HarnessModelBackend,
     modelID: String,
-    legacyContext: String = ""
+    legacyContext: String = "",
+    now: Date = Date()
   ) async -> Outcome {
     let unchanged = Outcome(session: session, foldedMessages: 0, usage: nil)
+    guard !isCircuitOpen(for: session.id) else { return unchanged }
     let window = max(4_096, contextWindow)
     let prompt = Self.promptTokens(
       session: session, pending: pending, overheadTokens: overheadTokens)
-    let overTrigger = Double(prompt) >= Double(window) * policy.triggerFraction
+    let fillFraction = Double(prompt) / Double(window)
+    let overTrigger = fillFraction >= policy.triggerFraction
+    let overUrgentTrigger = fillFraction >= policy.urgentTriggerFraction
     let tooManyMessages = session.messages.count + 1 >= policy.maximumLiveMessages
     guard force || overTrigger || tooManyMessages else { return unchanged }
+
+    // 90%-TTL / idle-aware compaction guard: if the session was already compacted within 90% of
+    // the prompt-cache TTL and is actively running (not idle), defer re-compaction until either
+    // the cache is cold/expiring or usage hits the urgent ceiling so we don't thrash or bust
+    // warm caches on every turn.
+    if !force && !overUrgentTrigger && !tooManyMessages,
+      let lastCompactedAt = session.compaction?.updatedAt
+    {
+      let ttlGuardWindow = policy.cacheTTLSeconds * 0.9
+      let elapsedSinceCompaction = now.timeIntervalSince(lastCompactedAt)
+      let idleDuration = now.timeIntervalSince(session.updatedAt)
+      if elapsedSinceCompaction < ttlGuardWindow && idleDuration < policy.idleCompactionSeconds {
+        return unchanged
+      }
+    }
 
     let summaryWords = min(2_500, max(150, window / 40))
     let summaryAllowance = summaryWords * 2
@@ -130,7 +187,9 @@ public struct HarnessCompactor: Sendable {
         guard !text.isEmpty else { throw HarnessError.missingFinalResponse }
         summary = text
       }
+      circuitBreaker.recordSuccess(for: session.id)
     } catch {
+      circuitBreaker.recordFailure(for: session.id)
       // A failed summary must not fail the person's turn. Fold without a new summary; the store's
       // archive digest still carries the most important lines.
       summary = session.compaction?.summary ?? legacyContext
@@ -146,7 +205,8 @@ public struct HarnessCompactor: Sendable {
       compacted.compaction = HarnessCompaction(
         summary: summary,
         foldedMessageCount: (session.compaction?.foldedMessageCount ?? 0) + foldCount,
-        contextWindowTokens: window)
+        contextWindowTokens: window,
+        updatedAt: now)
     }
     return Outcome(session: compacted, foldedMessages: foldCount, usage: usage)
   }
@@ -218,5 +278,26 @@ public struct HarnessCompactor: Sendable {
       Conversation to fold into the summary:
       \(transcript)
       """
+  }
+}
+
+private final class CircuitBreaker: @unchecked Sendable {
+  private let lock = NSLock()
+  private var failuresBySession: [String: Int] = [:]
+
+  func consecutiveFailures(for sessionID: String) -> Int {
+    lock.withLock { failuresBySession[sessionID] ?? 0 }
+  }
+
+  func recordFailure(for sessionID: String) {
+    lock.withLock { failuresBySession[sessionID, default: 0] += 1 }
+  }
+
+  func recordSuccess(for sessionID: String) {
+    lock.withLock { _ = failuresBySession.removeValue(forKey: sessionID) }
+  }
+
+  func reset(for sessionID: String) {
+    lock.withLock { _ = failuresBySession.removeValue(forKey: sessionID) }
   }
 }

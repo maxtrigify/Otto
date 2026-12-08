@@ -59,9 +59,16 @@ final class BrainSearchIndex {
   }
 
   func rebuild(with records: [MemoryRecord]) throws {
-    try execute("DELETE FROM brain_fts")
-    for record in records {
-      try insert(record)
+    try execute("BEGIN IMMEDIATE")
+    do {
+      try execute("DELETE FROM brain_fts")
+      for record in records {
+        try insert(record)
+      }
+      try execute("COMMIT")
+    } catch {
+      try? execute("ROLLBACK")
+      throw error
     }
   }
 
@@ -313,6 +320,7 @@ final class BrainSearchIndex {
     // stores for the same workspace. Let SQLite wait for the derived index writer instead of
     // making the entire memory tool surface disappear because of a momentary lock.
     sqlite3_busy_timeout(database, 5_000)
+    try execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;")
   }
 
   private func insert(_ record: MemoryRecord) throws {

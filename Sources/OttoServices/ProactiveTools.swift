@@ -326,10 +326,10 @@ public enum ProactiveToolSupport {
         "Connector watchers are created by Auto-Tap; turn a connection on with proactive.set_source_watching"
       )
     case "calendarupcoming", "calendar":
-      throw ToolRegistryError.invalidInput("Calendar watchers are not available yet")
+      return .calendarUpcoming
     default:
       throw ToolRegistryError.invalidInput(
-        "Use kind githubRepo, gitWorkspace, homeCardDelta or macWake")
+        "Use kind githubRepo, gitWorkspace, homeCardDelta, calendarUpcoming or macWake")
     }
   }
 
@@ -383,17 +383,25 @@ public enum ProactiveToolSupport {
       guard let target, !target.isEmpty else {
         throw ToolRegistryError.invalidInput("Set target to the Home card title")
       }
-    case .macWake, .calendarUpcoming, .connectorPoll:
+    case .calendarUpcoming:
+      guard let target, !target.isEmpty else {
+        throw ToolRegistryError.invalidInput(
+          "Set target to the calendar connection id (e.g. calendar:<account-id>)")
+      }
+    case .macWake, .connectorPoll:
       break
     }
     // GitHub is polled no more than every 5 minutes to stay well inside API limits.
     let floor: Double = kind == .githubRepo ? 5 : 1
-    let minutes = min(max(input.intervalMinutes ?? 15, floor), 24 * 60)
+    let minutes = min(
+      max(input.intervalMinutes ?? (kind == .calendarUpcoming ? 5 : 15), floor), 24 * 60)
     return ProactiveWatcher(
       name: input.name, kind: kind, intervalSeconds: minutes * 60,
       config: ProactiveWatcherConfig(
         target: kind == .macWake ? nil : target,
-        thresholdPercent: kind == .homeCardDelta ? input.thresholdPercent : nil),
+        thresholdPercent: kind == .homeCardDelta ? input.thresholdPercent : nil,
+        connectorID: kind == .calendarUpcoming ? target : nil,
+        toolName: kind == .calendarUpcoming ? "calendar.events" : nil),
       createdAt: now)
   }
 }
@@ -591,6 +599,7 @@ extension ApplicationServices {
           }
         },
         MacWakeWatcherChecker(),
+        CalendarUpcomingChecker(reader: reader),
         ConnectorPollWatcherChecker(reader: reader, noise: noise),
       ], activityGate: gate)
   }

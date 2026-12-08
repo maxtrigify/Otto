@@ -17,6 +17,7 @@ final class WorkingContextMonitor: ObservableObject {
   private let fallbackDirectory: String?
   private var consumers = 0
   private var refreshTask: Task<Void, Never>?
+  var onDetachLastConsumer: (@MainActor () -> Void)?
 
   init(processID: Int32?, fallbackDirectory: String?) {
     self.processID = processID
@@ -45,6 +46,7 @@ final class WorkingContextMonitor: ObservableObject {
     guard consumers == 0 else { return }
     refreshTask?.cancel()
     refreshTask = nil
+    onDetachLastConsumer?()
   }
 }
 
@@ -65,7 +67,16 @@ enum WorkingContextMonitors {
       processID: processID,
       fallbackDirectory: key.fallbackDirectory
     )
+    monitor.onDetachLastConsumer = { [weak monitor] in
+      guard let monitor else { return }
+      evict(monitor, for: key)
+    }
     entries[key] = monitor
     return monitor
+  }
+
+  private static func evict(_ monitor: WorkingContextMonitor, for key: WorkingContextKey) {
+    guard entries[key] === monitor else { return }
+    entries.removeValue(forKey: key)
   }
 }

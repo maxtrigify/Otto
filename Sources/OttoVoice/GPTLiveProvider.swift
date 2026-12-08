@@ -112,6 +112,10 @@ public actor GPTLiveProvider: StreamingVoiceProvider {
 
   /// What the person has said since Otto was last handed a request.
   private var heard = ""
+  /// Spoken assistant words for the current non-delegated turn, kept so the worker brain sees
+  /// multi-step instructions even when an earlier step produced no tool call.
+  private var assistantSpoken = ""
+  private var undeliveredTurns: [VoiceShortTermMemory.Turn] = []
   private var delegation: String?
   private var reply = ""
   private var speaking = false
@@ -248,16 +252,18 @@ public actor GPTLiveProvider: StreamingVoiceProvider {
       eventContinuation.yield(.partialTranscript(heard.trimmingCharacters(in: .whitespaces)))
     case "session.output_transcript.delta":
       touch()
-      commitHeard()
+      commitHeard(recordForBrain: true)
       speaking = true
-      eventContinuation.yield(.speaking(event["delta"] as? String ?? ""))
+      let delta = event["delta"] as? String ?? ""
+      assistantSpoken += delta
+      eventContinuation.yield(.speaking(delta))
       noteSpeech()
     case "session.delegation.created":
       guard let id = (event["delegation"] as? [String: Any])?["id"] as? String else { return }
       touch()
       let request = heard.trimmingCharacters(in: .whitespacesAndNewlines)
       Self.logger.notice("handed a request of \(request.count, privacy: .public) characters")
-      commitHeard()
+      commitHeard(recordForBrain: false)
       heard = ""
       guard !request.isEmpty else { return }
       // A newer request replaces whatever Otto was still doing for the last one.
@@ -280,11 +286,23 @@ public actor GPTLiveProvider: StreamingVoiceProvider {
 
   /// Records what the person said as a finished turn, once, when the model starts to answer or
   /// hands the request on.
-  private func commitHeard() {
+  private func commitHeard(recordForBrain: Bool) {
     let said = heard.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !said.isEmpty, !committed else { return }
     committed = true
+    if recordForBrain {
+      rememberTurn(role: .user, text: said)
+    }
     eventContinuation.yield(.finalTranscript(said))
+  }
+
+  private func rememberTurn(role: VoiceConversationRole, text: String) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    undeliveredTurns.append(VoiceShortTermMemory.Turn(role: role, text: trimmed))
+    if undeliveredTurns.count > VoiceShortTermMemory.defaultMaxTurns {
+      undeliveredTurns.removeFirst(undeliveredTurns.count - VoiceShortTermMemory.defaultMaxTurns)
+    }
   }
 
   /// GPT-Live never says when it has finished speaking, so a pause in its audio is taken as the
@@ -305,8 +323,12 @@ public actor GPTLiveProvider: StreamingVoiceProvider {
     // to be closed, or Otto goes on showing them as mid-sentence.
     if !committed {
       committed = true
-      eventContinuation.yield(.finalTranscript(heard.trimmingCharacters(in: .whitespaces)))
+      let said = heard.trimmingCharacters(in: .whitespaces)
+      rememberTurn(role: .user, text: said)
+      eventContinuation.yield(.finalTranscript(said))
     }
+    rememberTurn(role: .assistant, text: assistantSpoken)
+    assistantSpoken = ""
     // What the person said while the model was answering belongs to their next turn.
     heard = ""
     eventContinuation.yield(.speechFinished)
@@ -316,11 +338,15 @@ public actor GPTLiveProvider: StreamingVoiceProvider {
 
   private func ask(_ text: String) async {
     var message = text
+    if let prior = VoiceShortTermMemory.conversationPrefix(from: undeliveredTurns) {
+      message = prior + "\n\nCurrent request:\n" + message
+    }
+    undeliveredTurns.removeAll()
     if let context, context != sentContext, let json = try? JSONEncoder().encode(context) {
       sentContext = context
       message =
         "Current Otto workspace, for reference only (do not read it out):\n"
-        + String(decoding: json, as: UTF8.self) + "\n\n" + text
+        + String(decoding: json, as: UTF8.self) + "\n\n" + message
     }
     message = await VoiceScreen.attaching(screenReader, to: message)
     await brain.ask(message)

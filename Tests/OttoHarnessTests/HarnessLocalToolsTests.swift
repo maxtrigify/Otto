@@ -390,8 +390,11 @@ struct HarnessImageTests {
       for: HarnessBackendRequest(
         systemInstructions: "", modelID: "m", input: .conversation([message])))
     let object = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
-    let content = (object["messages"] as? [[String: Any]])?.first?["content"] as? String
+    let blocks = try #require(
+      (object["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]])
+    let content = blocks.first?["text"] as? String
     #expect(content?.contains("[Image not resent: /nonexistent/x.png]") == true)
+    #expect((blocks.first?["cache_control"] as? [String: Any])?["type"] as? String == "ephemeral")
   }
 
   @Test("Sessions store the image path, never its bytes")

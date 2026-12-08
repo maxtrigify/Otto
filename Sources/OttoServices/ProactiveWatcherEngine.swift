@@ -573,6 +573,166 @@ public actor MacWakeWatcherChecker: ProactiveWatcherChecker {
   }
 }
 
+// MARK: - Calendar upcoming & just-ended
+
+/// Detects upcoming meetings (T-15m before start) and just-ended meetings (T+5m after end)
+/// using the existing read-only Calendar connector plumbing — zero manual crons required.
+public struct CalendarUpcomingChecker: ProactiveWatcherChecker {
+  public let kind = ProactiveWatcherKind.calendarUpcoming
+  private let reader: any ProactiveConnectorReader
+  /// Minutes before meeting start to raise a prep signal (default 15m).
+  public let upcomingLeadMinutes: Double
+  /// Minutes after meeting end to raise a follow-up signal (default 15m window covering T+5m).
+  public let postMeetingWindowMinutes: Double
+
+  public static let defaultUpcomingLeadMinutes: Double = 15
+  public static let defaultPostMeetingWindowMinutes: Double = 15
+  public static let defaultPostMeetingGraceMinutes: Double = 5
+
+  public init(
+    reader: any ProactiveConnectorReader,
+    upcomingLeadMinutes: Double = defaultUpcomingLeadMinutes,
+    postMeetingWindowMinutes: Double = defaultPostMeetingWindowMinutes
+  ) {
+    self.reader = reader
+    self.upcomingLeadMinutes = max(upcomingLeadMinutes, 1)
+    self.postMeetingWindowMinutes = max(postMeetingWindowMinutes, 1)
+  }
+
+  public func check(_ watcher: ProactiveWatcher, now: Date) async throws -> ProactiveCheckResult {
+    guard let connectorID = watcher.config.connectorID ?? watcher.config.target,
+      !connectorID.isEmpty
+    else { throw ProactiveCheckError("Set the calendar connection to watch.") }
+    let tool = watcher.config.toolName ?? "calendar.events"
+    try ProactiveReadOnlyToolPolicy.check(tool)
+
+    var arguments = watcher.config.toolArguments ?? [:]
+    if arguments["windowHours"] == nil { arguments["windowHours"] = "2" }
+    if arguments["lookbackMinutes"] == nil { arguments["lookbackMinutes"] = "60" }
+
+    let items = try await reader.read(connectorID: connectorID, tool: tool, arguments: arguments)
+    let connector = watcher.sourceConnector ?? "Google Calendar"
+    let leadSeconds = upcomingLeadMinutes * 60
+    let postSeconds = postMeetingWindowMinutes * 60
+
+    var signals: [ProactiveSignal] = []
+    for item in items {
+      let (startDate, endDate) = Self.parseTimes(from: item)
+      let cleanTitle = ProactiveSanitizer.clean(
+        item.title.isEmpty ? "Untitled meeting" : item.title, limit: 100)
+      let safeURL = item.url.flatMap { $0.hasPrefix("https://") ? $0 : nil }
+
+      if let startDate {
+        let secondsUntilStart = startDate.timeIntervalSince(now)
+        if secondsUntilStart > 0 && secondsUntilStart <= leadSeconds {
+          let minutesLeft = max(1, Int(ceil(secondsUntilStart / 60)))
+          let urgency: ProactiveUrgency = minutesLeft <= 5 ? .urgent : .normal
+          signals.append(
+            ProactiveSignal(
+              watcherID: watcher.id,
+              kind: kind,
+              title: "\(cleanTitle) starts in \(minutesLeft)m",
+              summary:
+                "\(cleanTitle) starts in \(minutesLeft) minute\(minutesLeft == 1 ? "" : "s"). Otto can pull context and prep talking points.",
+              urgency: urgency,
+              fingerprint: "calendar:\(connectorID):upcoming:\(item.id)",
+              detectedAt: now,
+              metadata: [
+                "source": connector,
+                "connector": connectorID,
+                "eventID": item.id,
+                "phase": "upcoming",
+                "minutesUntilStart": String(minutesLeft),
+                ProactiveSignal.untrustedKey: "true",
+                ProactiveSignal.promptKey:
+                  "Prepare a concise brief for my upcoming meeting \(ProactiveSanitizer.fence(cleanTitle, source: connector, limit: 100)) starting in \(minutesLeft) minutes: key context, open threads, and 3 talking points. Read-only; do not send anything.",
+              ],
+              url: safeURL,
+              projectID: watcher.projectID,
+              projectName: watcher.projectName,
+              sourceConnector: connector,
+              confidenceScore: 0.85
+            ))
+        }
+      }
+
+      if let endDate {
+        let secondsSinceEnd = now.timeIntervalSince(endDate)
+        if secondsSinceEnd >= 0 && secondsSinceEnd <= postSeconds {
+          let minutesAgo = max(1, Int(round(secondsSinceEnd / 60)))
+          signals.append(
+            ProactiveSignal(
+              watcherID: watcher.id,
+              kind: kind,
+              title: "\(cleanTitle) just ended",
+              summary:
+                "\(cleanTitle) wrapped up \(minutesAgo)m ago. Capture follow-ups and action items while they are fresh.",
+              urgency: .normal,
+              fingerprint: "calendar:\(connectorID):ended:\(item.id)",
+              detectedAt: now,
+              metadata: [
+                "source": connector,
+                "connector": connectorID,
+                "eventID": item.id,
+                "phase": "ended",
+                "minutesSinceEnd": String(minutesAgo),
+                ProactiveSignal.untrustedKey: "true",
+                ProactiveSignal.promptKey:
+                  "The meeting \(ProactiveSanitizer.fence(cleanTitle, source: connector, limit: 100)) just ended. Draft a short recap template with action items and follow-up questions for me to review. Do not send anything.",
+              ],
+              url: safeURL,
+              projectID: watcher.projectID,
+              projectName: watcher.projectName,
+              sourceConnector: connector,
+              confidenceScore: 0.78
+            ))
+        }
+      }
+    }
+
+    return ProactiveCheckResult(signals: signals, checkpoint: watcher.checkpoint)
+  }
+
+  /// Extracts start and end dates from `item.markers` (`start=<iso>`, `end=<iso>`) or falls back
+  /// to parsing `Starts <iso>` / `Ends <iso>` from `item.detail`.
+  static func parseTimes(from item: ProactiveConnectorItem) -> (start: Date?, end: Date?) {
+    var startRaw: String?
+    var endRaw: String?
+    for marker in item.markers {
+      if marker.hasPrefix("start=") {
+        startRaw = String(marker.dropFirst("start=".count))
+      } else if marker.hasPrefix("end=") {
+        endRaw = String(marker.dropFirst("end=".count))
+      }
+    }
+    if startRaw == nil, let token = extractToken(after: "Starts ", in: item.detail) {
+      startRaw = token
+    }
+    if endRaw == nil, let token = extractToken(after: "Ends ", in: item.detail) {
+      endRaw = token
+    }
+    return (startRaw.flatMap(parseISO8601), endRaw.flatMap(parseISO8601))
+  }
+
+  private static func extractToken(after prefix: String, in text: String) -> String? {
+    guard let range = text.range(of: prefix) else { return nil }
+    let rest = text[range.upperBound...]
+    let token = rest.prefix { !$0.isWhitespace && $0 != "," && $0 != ";" }
+    return token.isEmpty ? nil : String(token)
+  }
+
+  private static func parseISO8601(_ raw: String) -> Date? {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let fractional = ISO8601DateFormatter()
+    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = fractional.date(from: trimmed) { return date }
+    let standard = ISO8601DateFormatter()
+    standard.formatOptions = [.withInternetDateTime]
+    return standard.date(from: trimmed)
+  }
+}
+
 // MARK: - Engine
 
 /// What one pass over the watchers did: the new signals, how many watchers actually ran and

@@ -20,7 +20,7 @@ public enum AgentExecutionMode: String, Sendable, Equatable {
   case oneShotProvider
 }
 
-public enum AgentTranscriptRole: String, Sendable, Equatable {
+public enum AgentTranscriptRole: String, Codable, Sendable, Equatable {
   case user
   case assistant
   case activity
@@ -28,7 +28,7 @@ public enum AgentTranscriptRole: String, Sendable, Equatable {
 
 /// Distinguishes what a transcript entry represents so the conversation surface can render each
 /// with the right visual treatment: prose, collapsed reasoning, a tool-call chip, or a notice.
-public enum AgentTranscriptKind: String, Sendable, Equatable {
+public enum AgentTranscriptKind: String, Codable, Sendable, Equatable {
   case text
   case reasoning
   case toolCall
@@ -38,7 +38,7 @@ public enum AgentTranscriptKind: String, Sendable, Equatable {
 /// A clean conversational projection of a provider session. The PTY scrollback remains the
 /// source of truth for diagnostics and unusual interactive prompts; these entries are the human
 /// reading layer presented by the canvas.
-public struct AgentTranscriptEntry: Identifiable, Sendable, Equatable {
+public struct AgentTranscriptEntry: Identifiable, Codable, Sendable, Equatable {
   public let id: UUID
   public var role: AgentTranscriptRole
   public var kind: AgentTranscriptKind

@@ -746,8 +746,10 @@ final class VoiceController: ObservableObject {
   /// What is in front of the person, read with the same tools an agent would use, so voice
   /// starts each request already knowing what "this" is.
   func readScreen() async -> String? {
+    republishVoiceContext()
     guard let screen = lastVoiceContext?.screen else { return nil }
     var reads: [(name: String, input: JSONValue)] = []
+    var draftSummary: String?
     switch (screen.place, screen.kind) {
     case ("Home", _):
       reads = [("home.list_approvals", .object([:])), ("home.list_cards", .object([:]))]
@@ -758,6 +760,21 @@ final class VoiceController: ObservableObject {
     case (_, "session"?), (_, "bot"?):
       if let id = screen.nodeID {
         reads = [("agent.get_result", .object(["agentID": .string(id.uuidString)]))]
+        let key = ComposerDrafts.agentKey(id)
+        let attachments = ComposerDrafts.attachments(for: key)
+        draftSummary = Self.composerDraftSummary(
+          text: ComposerDrafts.text(for: key),
+          pastes: attachments.pastes,
+          imagePaths: attachments.imagePaths
+        )
+      }
+    case (_, "team"?):
+      if let teamID = store.snapshot.chatNavigation.selectedTeamID {
+        draftSummary = Self.composerDraftSummary(
+          text: ComposerDrafts.text(for: "team:\(teamID)"),
+          pastes: [],
+          imagePaths: []
+        )
       }
     case (_, "document"?):
       if let path = screen.path { reads = [("docs.read", .object(["doc": .string(path)]))] }
@@ -779,7 +796,39 @@ final class VoiceController: ObservableObject {
       else { continue }
       parts.append("\(read.name): " + String(decoding: data, as: UTF8.self))
     }
+    if let draftSummary {
+      parts.append(draftSummary)
+    }
     return VoiceScreen.excerpt(parts.joined(separator: "\n"))
+  }
+
+  /// Formats unsent composer text, pasted chips, and attached images so voice can see what the
+  /// person just typed or pasted into the open chat before they press Send.
+  nonisolated static func composerDraftSummary(
+    text: String,
+    pastes: [String],
+    imagePaths: [String]
+  ) -> String? {
+    var sections: [String] = []
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty {
+      sections.append("Unsent text in chat composer: \(trimmed)")
+    }
+    let nonEmptyPastes =
+      pastes
+      .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+      .filter { !$0.isEmpty }
+    if !nonEmptyPastes.isEmpty {
+      sections.append(
+        "Unsent pasted text in chat composer:\n" + nonEmptyPastes.joined(separator: "\n---\n")
+      )
+    }
+    if !imagePaths.isEmpty {
+      let names = imagePaths.map { URL(fileURLWithPath: $0).lastPathComponent }
+      sections.append("Unsent attached images in chat composer: \(names.joined(separator: ", "))")
+    }
+    guard !sections.isEmpty else { return nil }
+    return sections.joined(separator: "\n")
   }
 
   /// Whether Home is in front. Home is a view of its own, not a place in Chat's navigation, so
@@ -1214,17 +1263,20 @@ final class VoiceController: ObservableObject {
     cloudMicrophoneEnabled = microphoneEnabled
     connectedEngine = engine
     Self.logger.notice("connecting voice on \(self.engine.rawValue, privacy: .public)")
+    let recentConversation = await session.conversationRecords()
     switch engine {
     case .local:
       await session.connect(
-        provider: makeLocalVoiceProvider(), microphoneEnabled: microphoneEnabled)
+        provider: makeLocalVoiceProvider(recentConversation: recentConversation),
+        microphoneEnabled: microphoneEnabled)
     case .xai:
       await session.connect(
         provider: XAIRealtimeProvider(
           secrets: secrets,
           configuration: XAIRealtimeConfiguration(
             voice: selectedVoiceID,
-            instructions: Self.supervisorInstructions,
+            instructions: VoiceShortTermMemory.appending(
+              to: Self.supervisorInstructions, records: recentConversation),
             reasoningEffort: "none"
           )
         ),
@@ -1236,7 +1288,8 @@ final class VoiceController: ObservableObject {
           secrets: secrets,
           configuration: OpenAIRealtimeConfiguration(
             voice: selectedVoiceID,
-            instructions: Self.supervisorInstructions
+            instructions: VoiceShortTermMemory.appending(
+              to: Self.supervisorInstructions, records: recentConversation)
           )
         ),
         microphoneEnabled: microphoneEnabled
@@ -1249,9 +1302,12 @@ final class VoiceController: ObservableObject {
           secrets: secrets,
           brain: localVoiceBrain(
             claude: executable,
-            instructions: Self.supervisorInstructions + "\n\n" + Self.liveBackendInstructions),
+            instructions: VoiceShortTermMemory.appending(
+              to: Self.supervisorInstructions + "\n\n" + Self.liveBackendInstructions,
+              records: recentConversation)),
           configuration: GPTLiveConfiguration(
-            instructions: Self.liveConversationInstructions),
+            instructions: VoiceShortTermMemory.appending(
+              to: Self.liveConversationInstructions, records: recentConversation)),
           screenReader: { [weak self] in await self?.readScreen() }),
         microphoneEnabled: microphoneEnabled
       )
@@ -1582,7 +1638,9 @@ final class VoiceController: ObservableObject {
 
   /// The engine that needs no API key. Each missing piece reports itself in words the person
   /// can act on when Talk starts, rather than the engine being hidden from Settings.
-  private func makeLocalVoiceProvider() -> LocalVoiceProvider {
+  private func makeLocalVoiceProvider(recentConversation: [VoiceConversationRecord] = [])
+    -> LocalVoiceProvider
+  {
     let installed: any LocalSpeechRecognizing =
       if let configuration = ParakeetRuntimeConfiguration.installed() {
         sharedParakeetRecognizer(configuration: configuration)
@@ -1594,9 +1652,12 @@ final class VoiceController: ObservableObject {
     Task { await recognizer.listen(for: names) }
     let executable = URL(
       fileURLWithPath: ExecutableLocator.candidates("claude").first ?? "/usr/local/bin/claude")
+    let instructions = VoiceShortTermMemory.appending(
+      to: Self.supervisorInstructions + "\n\n" + Self.localSpeechInstructions,
+      records: recentConversation)
     return LocalVoiceProvider(
       recognizer: recognizer,
-      brain: localVoiceBrain(claude: executable),
+      brain: localVoiceBrain(claude: executable, instructions: instructions),
       synthesizer: localSpeechSynthesizer(),
       filter: localVoiceFilter(),
       onlyThePersonsVoice: onlyMyVoice,
