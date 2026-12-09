@@ -393,6 +393,11 @@ public actor BrowserRuntime {
     return BrowserResolvedElement(elementID: element.id, pageRevision: snapshot.pageRevision)
   }
 
+  /// The element with `elementID` in the latest inspection, if that inspection is still cached.
+  public func inspectedElement(nodeID: UUID, elementID: String) -> BrowserPageElement? {
+    pageSnapshots[nodeID]?.elements.first(where: { $0.id == elementID })
+  }
+
   public func latestPageRevision(nodeID: UUID) async throws -> String {
     let cachedRevision = pageSnapshots[nodeID]?.pageRevision
     if let revision = cachedRevision { return revision }
@@ -421,7 +426,7 @@ public actor BrowserRuntime {
         title = "Clicked \(elementName?.isEmpty == false ? elementName! : "page element")"
       case .type:
         title = "Entered text in \(elementName?.isEmpty == false ? elementName! : "field")"
-      case .scroll: title = "Scrolled page"
+      case .scroll: title = result.scrolled == false ? "Nothing scrolled" : "Scrolled page"
       }
       recordActivity(nodeID: nodeID, kind: .interaction, title: title)
       return result
@@ -638,6 +643,11 @@ public enum BrowserRuntimeError: Error, LocalizedError, Equatable, Sendable {
   case stalePageSnapshot
   case pageElementNotFound(String)
   case pageElementAmbiguous(String)
+
+  public var isElementNotFound: Bool {
+    if case .pageElementNotFound = self { return true }
+    return false
+  }
 
   public var errorDescription: String? {
     switch self {
