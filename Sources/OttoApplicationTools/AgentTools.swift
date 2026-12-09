@@ -1581,19 +1581,7 @@ func boundedConversationalOutput(_ snapshot: AgentRuntimeSnapshot) -> String {
 }
 
 private func launchCommand(for provider: AgentProvider) -> String {
-  switch provider {
-  case .claudeCode: "claude"
-  case .codex: "codex"
-  case .openAI: "otto-openai-agent"
-  case .hermes: "hermes"
-  case .cursor: "cursor-agent"
-  case .kimi: "kimi"
-  case .openCode: "opencode"
-  case .pi: "pi"
-  case .antigravity: "agy"
-  case .grok: "grok"
-  case .shell: "shell"
-  }
+  provider.defaultLaunchCommand
 }
 
 private func providerAdapters() -> [any AgentAdapter] {
