@@ -71,7 +71,8 @@ public actor ObservabilityStore: ToolAuditSink {
 
   public func recordRuntimeEvent(
     _ event: RuntimeEvent,
-    provider: AgentProvider?
+    provider: AgentProvider?,
+    agentState: AgentLifecycleState? = nil
   ) throws {
     switch event {
     case .output, .transcriptChanged:
@@ -98,7 +99,9 @@ public actor ObservabilityStore: ToolAuditSink {
         )
       )
     case .exited(let agentID, let code):
-      if code != 0 {
+      // Intentional stops (e.g. cold-start recycle / model switch / stop request) exit via SIGTERM
+      // (143) with `.stopped` state and are not provider failures.
+      if code != 0, agentState != .stopped, agentState != .interrupted, agentState != .done {
         try append(
           ObservabilityEvent(
             kind: .providerFailure,

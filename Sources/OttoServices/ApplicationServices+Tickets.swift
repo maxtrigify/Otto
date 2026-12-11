@@ -21,12 +21,14 @@ extension ApplicationServices {
     title: String, task: String = "", limits: String? = nil, handsBack: String? = nil,
     assignee: UUID? = nil, reviewer: Ticket.Party = .person, parentID: UUID? = nil,
     creator: Ticket.Party = .person, creatorNodeID: UUID? = nil, why: String? = nil,
-    standards: [String] = [], hold: Bool = false
+    standards: [String] = [], resources: [String] = [], hold: Bool = false
   ) async throws -> Ticket {
     if let assignee, reviewer == .bot(assignee) { throw TicketStore.TicketError.ownReview }
+    let normalizedResources = TicketResourceLock.normalize(resources)
     var ticket = Ticket(
       title: title, task: task, limits: limits, handsBack: handsBack, reviewer: reviewer,
-      creator: creator, parentID: parentID)
+      creator: creator, parentID: parentID,
+      resources: normalizedResources.isEmpty ? nil : normalizedResources)
     let ownStandards = standards.map(StandardsStore.clean).filter { !$0.isEmpty }
     ticket.standards = ownStandards.isEmpty ? nil : Array(ownStandards.prefix(10))
     ticket.events = [Ticket.Event(kind: .created, actor: creator, text: TicketStore.clip(task))]
@@ -83,6 +85,7 @@ extension ApplicationServices {
       throw TicketStore.TicketError.wrongStatus("That ticket isn't waiting to be started.")
     }
     try tickets.remove(id: id)
+    await closeTicketExecutionNode(for: id)
     guard case .bot(let creatorID) = current.creator else { return }
     let parent = current.parentID.flatMap { tickets.ticket(id: $0) }
     _ = try? await promptTicketBot(
@@ -96,7 +99,8 @@ extension ApplicationServices {
         That was a part of \($0.label). Carry on without it: do it another way, or hand \
         \($0.label) back with what you have and say what is missing.
         """
-      } ?? "Nothing is required.")
+      } ?? "Nothing is required.",
+      target: .botChat(preferredNodeID: preferredReturnNodeID(for: creatorID, ticket: current)))
   }
 
   /// Gives a ticket to a bot and starts it. A bot taking its own ticket just carries on in the
@@ -113,19 +117,42 @@ extension ApplicationServices {
       throw ToolRegistryError.invalidInput("That bot is no longer available.")
     }
     guard current.reviewer != .bot(profileID) else { throw TicketStore.TicketError.ownReview }
+    let reassignedToDifferentBot =
+      current.assigneeProfileID != nil && current.assigneeProfileID != profileID
+    if reassignedToDifferentBot {
+      await closeTicketExecutionNode(for: id)
+    }
+    if actor != .bot(profileID),
+      let queued = try queueTicketIfResourceLocked(id: id, for: profileID, by: actor)
+    {
+      if reassignedToDifferentBot {
+        _ = try? tickets.update(id: id) { ticket in
+          ticket.executionNodeID = nil
+          ticket.agentNodeID = nil
+        }
+      }
+      return queued
+    }
     let ticket = try tickets.update(id: id) { ticket in
       ticket.assigneeProfileID = profileID
+      if reassignedToDifferentBot {
+        ticket.executionNodeID = nil
+        ticket.agentNodeID = nil
+      }
       ticket.status = .doing
       ticket.question = nil
       // Until the brief reaches the bot the ticket reads as "starting", not "working".
       ticket.dispatchedAt = nil
       ticket.awaitingGoAhead = nil
+      ticket.waitingOnResources = nil
       ticket.events.append(
         Ticket.Event(kind: .assigned, actor: actor, text: "Given to \(profile.name)."))
     }
     if actor == .bot(profileID) {
       return try tickets.update(id: id) { ticket in
-        ticket.agentNodeID = actorNodeID ?? ticket.agentNodeID
+        let selfNodeID = actorNodeID ?? ticket.activeExecutionNodeID
+        ticket.agentNodeID = selfNodeID
+        ticket.executionNodeID = selfNodeID
         ticket.dispatchedAt = .now
       }
     }
@@ -176,13 +203,17 @@ extension ApplicationServices {
   }
 
   /// Approve or send back handed-back work. `actor` is who decided; a bot can only decide on
-  /// tickets it is the reviewer of, and never on its own work.
+  /// tickets it is the reviewer of, and never on its own work (unless the CEO is explicitly
+  /// recording a human's chat approval on a `reviewer == .person` ticket waiting in `review`).
   public func reviewTicket(
-    id: UUID, approve: Bool, note: String? = nil, by actor: Ticket.Party = .person
+    id: UUID, approve: Bool, note: String? = nil, by actor: Ticket.Party = .person,
+    humanApproved: Bool = false
   ) async throws {
     guard let current = tickets.ticket(id: id) else { throw TicketStore.TicketError.unknown }
     let note = note.map(TicketStore.clip).flatMap { $0.isEmpty ? nil : $0 }
-    if actor != .person {
+    let isHumanChatApproval =
+      approve && ceoMayRecordHumanChatApproval(current, actor: actor, humanApproved: humanApproved)
+    if actor != .person && !isHumanChatApproval {
       guard current.reviewer == actor || ceoMayReviewForPerson(current, actor: actor) else {
         throw TicketStore.TicketError.wrongStatus(
           "You are not the reviewer of \(current.label).")
@@ -196,14 +227,23 @@ extension ApplicationServices {
       guard actor == .person ? current.isOpen : current.status == .review else {
         throw TicketStore.TicketError.wrongStatus("\(current.label) isn't waiting for review.")
       }
+      let approvalActor: Ticket.Party = isHumanChatApproval ? .person : actor
+      let approvalText: String =
+        if isHumanChatApproval {
+          note.map { "Approved in chat: \($0)" } ?? "Approved in chat."
+        } else {
+          note ?? "Approved."
+        }
       let ticket = try tickets.update(id: id) { ticket in
         ticket.status = .done
         ticket.closedAt = .now
         ticket.question = nil
         ticket.events.append(
-          Ticket.Event(kind: .approved, actor: actor, text: note ?? "Approved."))
+          Ticket.Event(kind: .approved, actor: approvalActor, text: approvalText))
       }
+      await deactivateTicketExecutionNode(for: ticket)
       await tellCreatorTicketIsDone(ticket, decidedBy: actor)
+      await dispatchQueuedTicketsForReleasedResources(of: ticket)
       return
     }
     guard current.status == .review else {
@@ -228,12 +268,15 @@ extension ApplicationServices {
         """)
   }
 
-  public func deleteTicket(id: UUID) throws { try tickets.remove(id: id) }
+  public func deleteTicket(id: UUID) throws {
+    try tickets.remove(id: id)
+    Task { [weak self] in await self?.closeTicketExecutionNode(for: id) }
+  }
 
   // MARK: What the bot does
 
   func completeTicket(id: UUID, result: String, by actor: Ticket.Party) async throws -> Ticket {
-    let result = TicketStore.clip(result)
+    let result = TicketStore.clipResult(result)
     guard !result.isEmpty else {
       throw ToolRegistryError.invalidInput("Put the finished output in result.")
     }
@@ -265,7 +308,9 @@ extension ApplicationServices {
       ticket.question = nil
       ticket.events.append(Ticket.Event(kind: .handedBack, actor: actor, text: result))
     }
-    return await handToReviewer(ticket)
+    let reviewed = await handToReviewer(ticket)
+    await dispatchQueuedTicketsForReleasedResources(of: reviewed)
+    return reviewed
   }
 
   /// Handed-back work goes to its reviewer: the person sees it in Tickets; a bot is prompted.
@@ -283,7 +328,9 @@ extension ApplicationServices {
             kind: .approved, actor: .bot(owner),
             text: "Counted as done without your review, as your rule for the CEO allows."))
       }
-      return closed ?? ticket
+      let finalTicket = closed ?? ticket
+      await deactivateTicketExecutionNode(for: finalTicket)
+      return finalTicket
     }
     // "Approve on my behalf": the part is still down to the person, but their CEO may decide
     // it, so the CEO has to hear that it came back.
@@ -310,7 +357,8 @@ extension ApplicationServices {
           If it clearly meets the brief, call ticket.review with ticket "\(ticket.label)" and \
           decision "approve"; if it clearly misses, "send_back" with exactly what to fix. If \
           you are not sure, leave it for the person and end your turn.
-          """)
+          """,
+        target: .botChat(preferredNodeID: preferredReturnNodeID(for: creatorID, ticket: ticket)))
       return ticket
     }
     guard case .bot(let reviewerID) = ticket.reviewer, let result = ticket.result else {
@@ -341,7 +389,8 @@ extension ApplicationServices {
           \(ticket.brief)
           Then call ticket.review with ticket "\(ticket.label)" and decision "approve", or \
           "send_back" with a note saying exactly what to fix. Do not do the work yourself.
-          """)
+          """,
+        target: .botChat(preferredNodeID: preferredReturnNodeID(for: reviewerID, ticket: ticket)))
     } catch {
       // A reviewer that can't be reached must not leave the work stuck; the person decides.
       return
@@ -367,11 +416,17 @@ extension ApplicationServices {
       throw TicketStore.TicketError.wrongStatus(
         "\(current.label) is \(current.status.rawValue); it can't be blocked now.")
     }
-    return try tickets.update(id: id) { ticket in
+    let blocked = try tickets.update(id: id) { ticket in
       ticket.status = .blocked
       ticket.question = question
       ticket.events.append(Ticket.Event(kind: .blocked, actor: actor, text: question))
     }
+    if !(blocked.resources ?? []).isEmpty {
+      Task { @MainActor [weak self] in
+        await self?.dispatchQueuedTicketsForReleasedResources(of: blocked)
+      }
+    }
+    return blocked
   }
 
   func noteOnTicket(id: UUID, text: String, by actor: Ticket.Party) throws -> Ticket {
@@ -421,11 +476,29 @@ extension ApplicationServices {
       """ + standardsBriefing(ticket)
   }
 
+  enum TicketBotTarget {
+    /// Dedicated isolated execution thread bound to this ticket (distinct from the bot's canonical DM).
+    case ticketExecution(Ticket)
+    /// Return path for a reviewer/creator notification: uses an explicit live thread (such as a
+    /// parent ticket's isolated thread) when available, otherwise falls back to the bot's canonical DM.
+    case botChat(preferredNodeID: UUID? = nil)
+  }
+
+  /// The isolated execution session bound to a ticket, if it still exists.
+  public func ticketExecutionSession(ticketID: UUID) -> UUID? {
+    let candidate =
+      office.session(path: OfficeStore.ticketRunKey(ticketID))
+      ?? tickets.ticket(id: ticketID)?.activeExecutionNodeID
+    return liveAgentNodeID(candidate)
+  }
+
   private func dispatchTicket(_ ticket: Ticket, message: String) async throws {
     guard let profileID = ticket.assigneeProfileID else { return }
     let nodeID = try await promptTicketBot(
-      profileID: profileID, message: message, hidden: ticketInstructions(ticket))
+      profileID: profileID, message: message, hidden: ticketInstructions(ticket),
+      target: .ticketExecution(ticket))
     _ = try tickets.update(id: ticket.id) { ticket in
+      ticket.executionNodeID = nodeID
       ticket.agentNodeID = nodeID
       ticket.dispatchedAt = .now
     }
@@ -446,12 +519,13 @@ extension ApplicationServices {
     }
   }
 
-  /// Opens the bot's own chat if it isn't running and sends it a message with hidden
-  /// instructions for this turn only. Returns the chat it went to.
+  /// Sends a ticket-related prompt to a bot with hidden instructions for this turn only.
+  /// Ticket execution runs in an isolated per-ticket node; reviewer/creator notices return to
+  /// the relevant parent thread or canonical bot DM. Returns the node ID it went to.
   @discardableResult
-  func promptTicketBot(profileID: UUID, message: String, hidden: String) async throws
-    -> UUID
-  {
+  func promptTicketBot(
+    profileID: UUID, message: String, hidden: String, target: TicketBotTarget = .botChat()
+  ) async throws -> UUID {
     // Starting a bot can hang (a runtime that won't come up, a sign-in that expired). The
     // ticket must not sit there looking busy, so give up after a while and say so.
     // The CEO's brief and the person's rules for it travel with every ticket message. A
@@ -465,7 +539,7 @@ extension ApplicationServices {
         do {
           guard let self else { throw CancellationError() }
           let nodeID = try await self.sendToTicketBot(
-            profileID: profileID, message: message, hidden: hidden)
+            profileID: profileID, message: message, hidden: hidden, target: target)
           if gate.claim() { continuation.resume(returning: nodeID) }
         } catch {
           if gate.claim() { continuation.resume(throwing: error) }
@@ -482,9 +556,9 @@ extension ApplicationServices {
     }
   }
 
-  private func sendToTicketBot(profileID: UUID, message: String, hidden: String) async throws
-    -> UUID
-  {
+  private func sendToTicketBot(
+    profileID: UUID, message: String, hidden: String, target: TicketBotTarget
+  ) async throws -> UUID {
     if let override = ticketDispatchOverride {
       return try await override(profileID, message, hidden)
     }
@@ -492,18 +566,131 @@ extension ApplicationServices {
       throw ToolRegistryError.invalidInput("That bot is no longer available.")
     }
     let nodeID: UUID
-    if let live = entry.nodeID {
-      nodeID = live
-    } else {
-      let canvas = store.activeCanvas
-      let offset = Double(canvas.nodes.count * 22)
-      nodeID = try await openBotChannel(
-        entry.profile,
-        at: WorldPoint(
-          x: canvas.viewport.centerX - 170 + offset, y: canvas.viewport.centerY - 100 + offset))
+    switch target {
+    case .ticketExecution(let ticket):
+      nodeID = try await ensureTicketExecutionNode(for: ticket, profile: entry.profile)
+    case .botChat(let preferredNodeID):
+      if let preferredNodeID,
+        liveAgentNodeID(preferredNodeID) != nil,
+        self.profileID(forNode: preferredNodeID) == profileID
+      {
+        nodeID = preferredNodeID
+      } else if let live = entry.nodeID {
+        nodeID = live
+      } else {
+        let canvas = store.activeCanvas
+        let offset = Double(canvas.nodes.count * 22)
+        nodeID = try await openBotChannel(
+          entry.profile,
+          at: WorldPoint(
+            x: canvas.viewport.centerX - 170 + offset, y: canvas.viewport.centerY - 100 + offset))
+      }
     }
-    try await sendPrompt(agentID: nodeID, prompt: message, hiddenContext: hidden)
+    if let deliveryOverride = ticketPromptDeliveryOverride {
+      try await deliveryOverride(nodeID, message, hidden)
+    } else {
+      try await sendPrompt(agentID: nodeID, prompt: message, hiddenContext: hidden)
+    }
     return nodeID
+  }
+
+  /// Resolves or spawns a dedicated, sidebar-hidden execution node bound to `ticket.id` so the
+  /// specialist bot runs with its full profile identity, provider/model, workspace, MCP tools,
+  /// and ticket tools without polluting its canonical user DM channel.
+  func ensureTicketExecutionNode(for ticket: Ticket, profile: AgentProfile) async throws -> UUID {
+    let key = OfficeStore.ticketRunKey(ticket.id)
+    let canonicalNodeID = botChannels.canonicalChannel(for: profile.id)?.nodeID
+    if let existingID = office.session(path: key) ?? ticket.executionNodeID,
+      liveAgentNodeID(existingID) != nil,
+      self.profileID(forNode: existingID) == profile.id,
+      office.binding(of: existingID) == key || existingID != canonicalNodeID
+    {
+      if office.session(path: key) != existingID {
+        office.setSession(existingID, path: key)
+      }
+      return existingID
+    }
+    let canvas = store.activeCanvas
+    let offset = Double(canvas.nodes.count * 18)
+    let actorID = "ticket-\(ticket.id.uuidString)"
+    var context = internalContext
+    context.actorID = actorID
+    context.targetCanvasID = canvas.id
+    automationSpawnsInFlight += 1
+    defer {
+      automationSpawnsInFlight -= 1
+      office.releaseStartingRuns(owner: actorID)
+    }
+    let spawnInput = AgentSpawnProviderInput(
+      provider: profile.provider,
+      displayName: "\(profile.name) · \(ticket.label)",
+      prompt: nil,
+      workingDirectory: workspacePath,
+      x: canvas.viewport.centerX - 170 + offset,
+      y: canvas.viewport.centerY - 100 + offset,
+      model: profile.model,
+      effort: profile.effort,
+      executionStrategy: profile.executionStrategy,
+      permissionMode: AgentPermissionMode(rawValue: profile.permissionMode) ?? .workspaceWrite,
+      isolatedWorktree: profile.isolatedWorktree,
+      profileID: profile.id,
+      profileRevision: profile.revision,
+      profileInstructions: profile.instructions,
+      accountID: profile.accountID.flatMap { providerAccounts.account(id: $0)?.id }
+    )
+    let nodeID: UUID
+    if let spawnOverride = ticketNodeSpawnOverride {
+      nodeID = try await spawnOverride(spawnInput, context)
+    } else {
+      let value = try await registry.call(
+        name: "agent.spawn",
+        input: try JSONValue.encode(spawnInput),
+        context: context
+      )
+      nodeID = try value.decode(AgentSpawnOutput.self).agentID
+    }
+    office.setSession(nodeID, path: key)
+    await store.flushPersistence()
+    return nodeID
+  }
+
+  /// When a child ticket reports back to its reviewer or creator, prefer the open parent ticket's
+  /// execution thread if that bot is actively working the parent there; otherwise fall back to the
+  /// bot's canonical DM (e.g. Chief's chat with the person).
+  private func preferredReturnNodeID(for profileID: UUID, ticket: Ticket) -> UUID? {
+    guard let parentID = ticket.parentID,
+      let parent = tickets.ticket(id: parentID),
+      parent.isOpen,
+      parent.assigneeProfileID == profileID,
+      let parentNodeID = parent.activeExecutionNodeID,
+      liveAgentNodeID(parentNodeID) != nil,
+      self.profileID(forNode: parentNodeID) == profileID
+    else { return nil }
+    return parentNodeID
+  }
+
+  /// Stops an isolated ticket execution process once the ticket reaches a terminal state so idle
+  /// child processes don't leak, while keeping the hidden node inspectable from Tickets.
+  func deactivateTicketExecutionNode(for ticket: Ticket) async {
+    let key = OfficeStore.ticketRunKey(ticket.id)
+    guard let nodeID = office.session(path: key) else { return }
+    if let assignee = ticket.assigneeProfileID,
+      botChannels.canonicalChannel(for: assignee)?.nodeID == nodeID
+    {
+      return
+    }
+    try? await stop(agentID: nodeID)
+  }
+
+  /// Tears down and unbinds a ticket's isolated execution node (on deletion, decline, or
+  /// reassignment to another bot). Never closes a bot's canonical DM.
+  func closeTicketExecutionNode(for ticketID: UUID) async {
+    let key = OfficeStore.ticketRunKey(ticketID)
+    guard let nodeID = office.session(path: key) else { return }
+    office.setSession(nil, path: key)
+    let isCanonical = botChannels.channels.contains { $0.nodeID == nodeID }
+    guard !isCanonical else { return }
+    await closeRunSession(nodeID)
   }
 
   /// A bot that made a ticket hears when it is done, so it never has to poll.
@@ -535,7 +722,9 @@ extension ApplicationServices {
       }
     }
     do {
-      try await promptTicketBot(profileID: creatorID, message: message, hidden: hidden)
+      try await promptTicketBot(
+        profileID: creatorID, message: message, hidden: hidden,
+        target: .botChat(preferredNodeID: preferredReturnNodeID(for: creatorID, ticket: ticket)))
     } catch {
       _ = try? tickets.update(id: ticket.id) { ticket in
         ticket.events.append(
@@ -616,7 +805,7 @@ extension ApplicationServices {
 
   func flagUnreportedTickets(nodeID: UUID, failed: Bool) {
     for ticket in tickets.all
-    where ticket.status == .doing && ticket.agentNodeID == nodeID
+    where ticket.status == .doing && ticket.activeExecutionNodeID == nodeID
       && ticket.dispatchedAt != nil && !ticket.isUnreported && !ticket.isChecking
     {
       // A bot waiting on the parts it handed out has not gone quiet.
@@ -699,6 +888,7 @@ extension ApplicationServices {
         try await throttle.authorizePrompt(context)
         return try await self.toolReviewTicket(input, context: context)
       })
+    try await registerTicketControlTools()
   }
 
   /// Who is calling: a saved bot, a one-off session, or the person (UI, voice, CLI).
@@ -779,13 +969,18 @@ extension ApplicationServices {
       title: input.title, task: input.task ?? "", limits: input.limits,
       handsBack: input.handsBack, assignee: assignee, reviewer: reviewer, parentID: parentID,
       creator: actor, creatorNodeID: context.sourceNodeID, why: input.why,
-      standards: input.standards ?? [], hold: hold)
+      standards: input.standards ?? [], resources: input.resources ?? [], hold: hold)
     let note: String
     if ticket.isHeld, let assignee {
       note =
         "\(ticket.label) is waiting for the person to start it for "
         + "\(ticketPartyName(.bot(assignee))). Otto tells you when it is done, or if they "
         + "decide against it. Don't chase and don't do the work yourself."
+    } else if ticket.isWaitingOnResources, let assignee {
+      let locked = (ticket.waitingOnResources ?? []).joined(separator: ", ")
+      note =
+        "\(ticket.label) is queued for \(ticketPartyName(.bot(assignee))), waiting on resource "
+        + "lock(s): \(locked). It will start automatically as soon as the current holder finishes."
     } else if let assignee, actor != .bot(assignee) {
       note =
         "\(ticket.label) is with \(ticketPartyName(.bot(assignee))), who has started on it. "
@@ -823,9 +1018,16 @@ extension ApplicationServices {
     }
     let ticket = try await assignTicket(
       id: current.id, to: profile.id, by: actor, actorNodeID: context.sourceNodeID)
-    return TicketOutput(
-      tickets: [summary(ticket, events: false)],
-      note: "\(ticket.label) is with \(profile.name). Otto tells you when it is done.")
+    let note: String
+    if ticket.isWaitingOnResources {
+      let locked = (ticket.waitingOnResources ?? []).joined(separator: ", ")
+      note =
+        "\(ticket.label) is queued for \(profile.name), waiting on resource lock(s): \(locked). "
+        + "It will start automatically when released."
+    } else {
+      note = "\(ticket.label) is with \(profile.name). Otto tells you when it is done."
+    }
+    return TicketOutput(tickets: [summary(ticket, events: false)], note: note)
   }
 
   private func toolListTickets(_ input: TicketListInput, context: ToolContext) -> TicketOutput {
@@ -880,12 +1082,13 @@ extension ApplicationServices {
         + "if it comes back you get a message. You can end your turn.")
   }
 
-  private func toolBlockTicket(_ input: TicketBlockInput, context: ToolContext) throws
+  private func toolBlockTicket(_ input: TicketBlockInput, context: ToolContext) async throws
     -> TicketOutput
   {
     let ticket = try blockTicket(
       id: try resolveTicket(input.ticket).id, question: input.question,
       by: ticketActor(context))
+    await dispatchQueuedTicketsForReleasedResources(of: ticket)
     return TicketOutput(
       tickets: [summary(ticket, events: false)],
       note: "The person sees your question in Otto. Their answer arrives as a new message. "
@@ -896,14 +1099,21 @@ extension ApplicationServices {
     -> TicketOutput
   {
     let actor = ticketActor(context)
-    // An agent never decides in the person's place, unless the person gave their CEO that rule.
-    let asked = try resolveTicket(input.ticket)
-    if actor != .person, asked.reviewer == .person, !ceoMayReviewForPerson(asked, actor: actor) {
-      throw ToolRegistryError.invalidInput("The person reviews this ticket, not a bot.")
-    }
     let decision = input.decision.lowercased().replacingOccurrences(of: " ", with: "_")
     guard ["approve", "send_back"].contains(decision) else {
       throw ToolRegistryError.invalidInput("decision is approve or send_back.")
+    }
+    // An agent never decides in the person's place, unless the person gave their CEO that rule
+    // or explicitly approved a person-reviewed ticket in chat.
+    let asked = try resolveTicket(input.ticket)
+    let humanApproved = input.humanApproved == true
+    let isHumanChatApproval =
+      decision == "approve"
+      && ceoMayRecordHumanChatApproval(asked, actor: actor, humanApproved: humanApproved)
+    if actor != .person, asked.reviewer == .person,
+      !ceoMayReviewForPerson(asked, actor: actor), !isHumanChatApproval
+    {
+      throw ToolRegistryError.invalidInput("The person reviews this ticket, not a bot.")
     }
     let current = try resolveTicket(input.ticket)
     // Through the tool, a review is only ever of work that was handed back. Closing a ticket
@@ -913,7 +1123,9 @@ extension ApplicationServices {
         "\(current.label) is \(current.status.rawValue), not waiting for review.")
     }
     let id = current.id
-    try await reviewTicket(id: id, approve: decision == "approve", note: input.note, by: actor)
+    try await reviewTicket(
+      id: id, approve: decision == "approve", note: input.note, by: actor,
+      humanApproved: humanApproved)
     let ticket = tickets.ticket(id: id)
     var note = decision == "approve" ? "Approved and closed." : "Sent back with your note."
     // A manager that approves the last part is told plainly that its own ticket is next.
@@ -949,7 +1161,9 @@ extension ApplicationServices {
           "\(event.kind.rawValue) · \(Self.ticketPartyName(event.actor, profiles: profiles)): "
             + String(event.text.prefix(400))
         } : nil,
-      checked: ticket.isChecking ? "Being checked now" : ticket.latestCheck?.summary)
+      checked: ticket.isChecking ? "Being checked now" : ticket.latestCheck?.summary,
+      resources: ticket.resources,
+      waitingOnResources: ticket.waitingOnResources)
   }
 }
 
@@ -984,6 +1198,8 @@ public struct TicketSummary: Codable, Sendable, Equatable {
   public var events: [String]?
   /// What the checker found on the newest check, e.g. "6 of 7 passed · 1 failed".
   public var checked: String?
+  public var resources: [String]?
+  public var waitingOnResources: [String]?
 }
 
 public struct TicketOutput: Codable, Sendable, Equatable {
@@ -1002,12 +1218,15 @@ public struct TicketCreateInput: Codable, Sendable {
   public var why: String?
   /// Standards for this ticket only, on top of the bot's own.
   public var standards: [String]?
+  /// Optional shared resources locked while this ticket is `.doing` (e.g. `["browser"]`, `["workspace:Website"]`).
+  public var resources: [String]?
   public init(
     title: String, task: String? = nil, limits: String? = nil, handsBack: String? = nil,
     assignee: String? = nil, reviewer: String? = nil, parent: String? = nil, why: String? = nil,
-    standards: [String]? = nil
+    standards: [String]? = nil, resources: [String]? = nil
   ) {
     self.standards = standards
+    self.resources = resources
     self.title = title
     self.task = task
     self.limits = limits
@@ -1073,10 +1292,14 @@ public struct TicketReviewInput: Codable, Sendable {
   public var ticket: String
   public var decision: String
   public var note: String?
-  public init(ticket: String, decision: String, note: String? = nil) {
+  public var humanApproved: Bool?
+  public init(
+    ticket: String, decision: String, note: String? = nil, humanApproved: Bool? = nil
+  ) {
     self.ticket = ticket
     self.decision = decision
     self.note = note
+    self.humanApproved = humanApproved
   }
 }
 
@@ -1111,6 +1334,12 @@ public struct TicketCreateTool: OttoTool {
           description: """
             Yes/no checks for this ticket only, e.g. "Under 60 seconds". Another model checks \
             the work against these and the bot's own standards before review.
+            """),
+        "resources": .arraySchema(
+          of: .stringSchema(),
+          description: """
+            Optional exclusive resource locks while this ticket runs, e.g. ["browser"] or \
+            ["workspace:Website"]. Overlapping tickets queue automatically until the lock clears.
             """),
       ], required: ["title"]),
     outputSchema: .objectSchema(), requiredScopes: [.canvasWrite], riskLevel: .reversible)
@@ -1150,11 +1379,11 @@ public struct TicketListTool: OttoTool {
     name: "ticket.list",
     description: """
       Lists Otto tickets, newest first: open ones by default, or pass status (todo, doing, \
-      blocked, review, done, all). Pass mine true for tickets you own, created or review.
+      blocked, review, done, cancelled, all). Pass mine true for tickets you own, created or review.
       """,
     inputSchema: .objectSchema(
       properties: [
-        "status": .stringSchema(description: "todo, doing, blocked, review, done or all"),
+        "status": .stringSchema(description: "todo, doing, blocked, review, done, cancelled or all"),
         "mine": .booleanSchema(description: "Only tickets you own, created or review"),
       ]),
     outputSchema: .objectSchema(), requiredScopes: [.agentRead], riskLevel: .read)
@@ -1262,13 +1491,19 @@ public struct TicketReviewTool: OttoTool {
     description: """
       Decides on handed-back work for a ticket you are the reviewer of: decision approve \
       closes it, send_back returns it to the bot with a note saying exactly what to fix. You \
-      can't review your own work or a ticket the person reviews.
+      can't review your own work or a ticket the person reviews, except when the CEO records an \
+      explicit human approval from chat by setting humanApproved: true on a person-reviewed ticket \
+      waiting in review.
       """,
     inputSchema: .objectSchema(
       properties: [
         "ticket": ticketReferenceProperty,
         "decision": .stringSchema(description: "approve or send_back"),
         "note": .stringSchema(description: "What to fix (required for send_back)"),
+        "humanApproved": .booleanSchema(
+          description:
+            "CEO only: set true ONLY when the person explicitly approved a person-reviewed ticket in chat."
+        ),
       ], required: ["ticket", "decision"]),
     outputSchema: .objectSchema(), requiredScopes: [.canvasWrite], riskLevel: .reversible)
   private let handler: @Sendable (TicketReviewInput, ToolContext) async throws -> TicketOutput

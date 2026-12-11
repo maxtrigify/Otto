@@ -12,6 +12,135 @@ struct AgentHandoffTarget: Identifiable {
   let name: String
 }
 
+/// An in-flight delegated ticket shown in Chief's live delegations bar above the composer.
+struct ActiveDelegationItem: Identifiable, Equatable {
+  let id: UUID
+  let label: String
+  let title: String
+  let assigneeName: String
+  let startedAt: Date
+  let waitingOnResources: [String]
+  let needsUser: Bool
+}
+
+private struct LiveDelegationsBarView: View {
+  @Environment(\.ottoPalette) private var palette
+  let items: [ActiveDelegationItem]
+  let scale: Double
+  let onWatch: ((UUID) -> Void)?
+  let onStop: ((UUID) -> Void)?
+
+  private var runningAccent: Color {
+    Color(red: 0.28, green: 0.84, blue: 0.58)
+  }
+
+  var body: some View {
+    TimelineView(.periodic(from: .now, by: 1)) { context in
+      VStack(spacing: 5 * scale) {
+        ForEach(items) { item in
+          row(item, now: context.date)
+        }
+      }
+    }
+  }
+
+  private func row(_ item: ActiveDelegationItem, now: Date) -> some View {
+    let dotColor: Color =
+      item.needsUser
+      ? palette.cyan
+      : (!item.waitingOnResources.isEmpty ? palette.amber : runningAccent)
+    return HStack(spacing: 8 * scale) {
+      Circle()
+        .fill(dotColor)
+        .frame(width: 7 * scale, height: 7 * scale)
+        .shadow(color: dotColor.opacity(0.6), radius: 3)
+      Text(item.assigneeName)
+        .font(.ottoDisplay(11.5 * scale).weight(.semibold))
+        .foregroundStyle(palette.paper)
+        .lineLimit(1)
+      Text("· \(item.label) \(item.title)")
+        .font(.ottoDisplay(11.5 * scale))
+        .foregroundStyle(palette.muted)
+        .lineLimit(1)
+        .truncationMode(.tail)
+      statusTag(item, now: now)
+      Spacer(minLength: 6 * scale)
+      if let onWatch {
+        watchButton(item, action: onWatch)
+      }
+      if let onStop {
+        stopButton(item, action: onStop)
+      }
+    }
+    .padding(.horizontal, 12 * scale)
+    .padding(.vertical, 7 * scale)
+    .background(palette.raised.opacity(0.92), in: RoundedRectangle(cornerRadius: 10 * scale))
+    .overlay(
+      RoundedRectangle(cornerRadius: 10 * scale)
+        .stroke(palette.paper.opacity(0.09), lineWidth: 1)
+    )
+  }
+
+  @ViewBuilder
+  private func statusTag(_ item: ActiveDelegationItem, now: Date) -> some View {
+    if !item.waitingOnResources.isEmpty {
+      Text("Queued (\(item.waitingOnResources.joined(separator: ", ")))")
+        .font(.ottoLabel(9.5 * scale, weight: .bold))
+        .foregroundStyle(palette.amber)
+        .lineLimit(1)
+    } else if item.needsUser {
+      Text("Needs you")
+        .font(.ottoLabel(9.5 * scale, weight: .bold))
+        .foregroundStyle(palette.cyan)
+        .lineLimit(1)
+    } else {
+      Text("· \(Self.elapsedLabel(from: item.startedAt, to: now))")
+        .font(.ottoMono(10.5 * scale))
+        .foregroundStyle(palette.muted.opacity(0.8))
+        .monospacedDigit()
+        .lineLimit(1)
+    }
+  }
+
+  private func watchButton(_ item: ActiveDelegationItem, action: @escaping (UUID) -> Void) -> some View {
+    Button("Watch") { action(item.id) }
+      .buttonStyle(.plain)
+      .font(.ottoDisplay(11 * scale).weight(.medium))
+      .foregroundStyle(palette.paper.opacity(0.92))
+      .padding(.horizontal, 10 * scale)
+      .padding(.vertical, 4 * scale)
+      .background(palette.paper.opacity(0.08), in: RoundedRectangle(cornerRadius: 6 * scale))
+      .overlay(
+        RoundedRectangle(cornerRadius: 6 * scale)
+          .stroke(palette.paper.opacity(0.12), lineWidth: 1)
+      )
+      .help("Open \(item.assigneeName)'s live ticket thread")
+  }
+
+  private func stopButton(_ item: ActiveDelegationItem, action: @escaping (UUID) -> Void) -> some View {
+    Button("Stop") { action(item.id) }
+      .buttonStyle(.plain)
+      .font(.ottoDisplay(11 * scale).weight(.medium))
+      .foregroundStyle(palette.red)
+      .padding(.horizontal, 10 * scale)
+      .padding(.vertical, 4 * scale)
+      .background(palette.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 6 * scale))
+      .overlay(
+        RoundedRectangle(cornerRadius: 6 * scale)
+          .stroke(palette.red.opacity(0.28), lineWidth: 1)
+      )
+      .help("Cancel \(item.label) and stop \(item.assigneeName)")
+  }
+
+  private static func elapsedLabel(from start: Date, to now: Date) -> String {
+    let seconds = max(0, Int(now.timeIntervalSince(start)))
+    let minutes = seconds / 60
+    let remainder = seconds % 60
+    if minutes == 0 { return "\(remainder)s" }
+    return "\(minutes)m \(String(format: "%02d", remainder))s"
+  }
+}
+
 /// A readable conversation surface over the supervised PTY. The provider process and complete
 /// terminal scrollback remain untouched; this view projects prompts and structured results into a
 /// calm chat layout and keeps the raw terminal one click away.
@@ -83,6 +212,12 @@ struct AgentConversationBody: View {
   var voiceInsertion: ChatVoiceInsertion? = nil
   /// Called once an insertion has been handled, so a later re-selection cannot paste it again.
   var consumeVoiceInsertion: (UUID) -> Void = { _ in }
+  /// Active delegated tickets running under this bot (e.g. Chief's live delegations bar).
+  var activeDelegations: [ActiveDelegationItem] = []
+  var onWatchDelegation: ((UUID) -> Void)? = nil
+  var onStopDelegation: ((UUID) -> Void)? = nil
+
+  @State private var isImageDropTargeted = false
 
   @State private var composerDraft = AgentComposerDraft()
   @State private var selectedRunID: UUID?
@@ -238,6 +373,19 @@ struct AgentConversationBody: View {
           handleLink(url)
         }
       )
+      .dropDestination(for: URL.self) { urls, _ in
+        attachDroppedImages(urls)
+      } isTargeted: { targeted in
+        if isImageDropTargeted != targeted { isImageDropTargeted = targeted }
+      }
+      .overlay {
+        if isImageDropTargeted {
+          RoundedRectangle(cornerRadius: 10)
+            .stroke(palette.signal.opacity(0.75), style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+            .padding(6)
+            .allowsHitTesting(false)
+        }
+      }
   }
 
   private var conversationWithFocus: some View {
@@ -2322,6 +2470,11 @@ struct AgentConversationBody: View {
   private func composer(centered: Bool = false, zoom: Double? = nil) -> some View {
     let scale = zoom ?? self.scale
     return VStack(spacing: 0) {
+      if !activeDelegations.isEmpty {
+        liveDelegationsBar(scale: scale)
+          .padding(.horizontal, 12 * scale)
+          .padding(.top, 8 * scale)
+      }
       queuedMessages
       AgentUsageLimitCard(nodeID: node.id, scale: scale)
       // The context tray tucks 6pt behind the composer field so the two read as one
@@ -2615,6 +2768,26 @@ struct AgentConversationBody: View {
     guard panel.runModal() == .OK else { return }
     attachmentError = nil
     for url in panel.urls { attachImageFile(url) }
+  }
+
+  @ViewBuilder
+  private func liveDelegationsBar(scale: Double) -> some View {
+    LiveDelegationsBarView(
+      items: activeDelegations,
+      scale: scale,
+      onWatch: onWatchDelegation,
+      onStop: onStopDelegation
+    )
+  }
+
+  private func attachDroppedImages(_ urls: [URL]) -> Bool {
+    guard acceptsComposerInput else { return false }
+    let imageExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "tiff", "webp", "heic"]
+    let images = urls.filter { $0.isFileURL && imageExtensions.contains($0.pathExtension.lowercased()) }
+    guard !images.isEmpty else { return false }
+    attachmentError = nil
+    for url in images { attachImageFile(url) }
+    return true
   }
 
   private func attachImageFile(_ url: URL) {

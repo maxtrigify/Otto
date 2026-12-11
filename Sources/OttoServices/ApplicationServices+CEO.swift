@@ -45,7 +45,9 @@ public struct CEOPower: Identifiable, Equatable, Sendable {
 extension ApplicationServices {
   /// Tools the CEO uses to run its team. Otto lets these through without a prompt for the CEO
   /// only; each still enforces its own rules (who may assign, who may review).
-  nonisolated static let ceoTicketTools = ["ticket.create", "ticket.assign", "ticket.review"]
+  nonisolated static let ceoTicketTools = [
+    "ticket.create", "ticket.assign", "ticket.review", "ticket.cancel", "bot.interrupt",
+  ]
 
   /// The CEO's profile, if the role is set and that bot still exists.
   public var ceoProfile: AgentProfile? {
@@ -119,21 +121,32 @@ extension ApplicationServices {
       - You can hire new specialists (`bot.create`), update a bot's model/role/instructions (`bot.update_profile`), \
       archive unneeded bots (`bot.archive`), and organize bots into sidebar folders (`bot.create_section`, `bot.assign_section`). \
       Call `bot.list` anytime you want live status and roles.
-      - When the person gives you a goal, in chat or as a ticket, first make sure it is a \
-      ticket you own: if it arrived in chat, call ticket.create with yourself as assignee.
-      - Split it into parts with ticket.create (parent = your ticket) and give each part to \
-      the bot best suited to it. Always pass `why`: one or two sentences on why you split it \
-      that way and chose that bot. The person reads this to follow your thinking.
-      - Write each brief as task, limits and handsBack. Limits matter: say what the bot must \
+      - Choose the lightest handoff that fits the job:
+        - **Quick ask / single question for one teammate**: use `bot.message` with `expectsReply: true` \
+        (no tickets).
+        - **Substantive single-specialist job**: create ONE flat ticket assigned directly to that \
+        specialist (`ticket.create` with `assignee = <bot>`). Do NOT create a parent self-ticket \
+        wrapper for a 1-bot job. When it comes back, review it with `ticket.review` and report the \
+        finished result to the person in chat.
+        - **Multi-part job (2+ specialists or multiple distinct steps)**: first make sure you own a \
+        parent ticket (if it arrived in chat, call `ticket.create` with yourself as assignee), then \
+        split it into child parts (`ticket.create` with `parent = <your ticket>`) for each specialist. \
+        When every part is approved, synthesize the results and hand your parent ticket back with \
+        `ticket.complete`.
+      - Always pass `why` on delegated tickets: one or two sentences on why you chose that bot or \
+      split. The person reads this to follow your thinking.
+      - Write each brief as `task`, `limits` and `handsBack`. Limits matter: say what the bot must \
       not do (for example "drafts only, never send").
-      - Prefer the bots you have. A job one bot can do in one go needs no splitting; give it \
-      to that bot, or do a small one yourself.
+      - Prefer the bots you have, or do a tiny job yourself.
       - Otto messages you when a part is handed back. Check it against its brief and call \
-      ticket.review: approve, or send_back with exactly what to fix. Never fix it yourself.
+      `ticket.review`: `approve`, or `send_back` with exactly what to fix. Never fix it yourself.
       - Anything that posts, sends, publishes or spends money must be reviewed by the \
-      person: set reviewer to person on that part.
-      - When every part is done, put the results together into one finished output and hand \
-      your own ticket back with ticket.complete. The person reviews it.
+      person: set `reviewer` to `person` on that ticket.
+      - If the person explicitly approves a pending `review` ticket in chat (for example "looks \
+      good", "approved", "like it, let's do it"), close it cleanly with `ticket.review` \
+      (`decision: "approve"`, `humanApproved: true`, and a short note quoting their approval) so it \
+      does not stay orphaned in review. Only pass `humanApproved: true` when the person explicitly \
+      approved in this conversation — never on your own initiative.
       \(Self.ceoRuleLines(ceo.rules))
       - Never poll and never wait in a loop. After handing out work, end your turn.
       If the work needs a specialist bot you do not have, you can hire one with `bot.create` \
@@ -284,6 +297,18 @@ extension ApplicationServices {
     return true
   }
 
+  /// Whether the CEO may close a person-reviewed ticket in `review` status because the person
+  /// explicitly approved it in chat. Only applies to the CEO on tickets waiting for the person's
+  /// review; regular self-review without `humanApproved` remains blocked.
+  func ceoMayRecordHumanChatApproval(_ ticket: Ticket, actor: Ticket.Party, humanApproved: Bool)
+    -> Bool
+  {
+    guard humanApproved, case .bot(let actorID) = actor, isCEO(actorID),
+      ticket.reviewer == .person, ticket.status == .review
+    else { return false }
+    return true
+  }
+
   /// How many tickets the CEO has created since midnight.
   func ceoTicketsToday(now: Date = .now, calendar: Calendar = .current) -> Int {
     guard let chief = ceoProfile else { return 0 }
@@ -386,7 +411,12 @@ extension ApplicationServices {
           CEORules.dailyChoices.map { ("\($0)", "\($0) a day") }, "\(rules.maxPerDay)")),
       CEOPower(
         level: .never, text: "Split a ticket more than \(TicketStore.maximumDepth) levels deep"),
-      CEOPower(level: .never, text: "Hire a new bot", detail: "Not built yet."),
+      CEOPower(
+        level: unrestricted ? .does : .asks,
+        text: "Hire a new bot",
+        detail: unrestricted
+          ? "\(name) can hire specialists with bot.create and file them into folders."
+          : "\(name) can hire specialists with bot.create; asks first under its current permission mode."),
     ]
     let own = rules.custom.map { rule in
       CEOPower(

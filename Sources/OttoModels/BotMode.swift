@@ -194,6 +194,7 @@ public struct BotMessageDelivery: Codable, Equatable, Sendable, Identifiable {
   public var channelID: UUID
   public var projectContext: ConversationProjectContext?
   public var body: String
+  public var expectsReply: Bool?
   public var trust: BotMessageTrust
   public var hopCount: Int
   public var state: BotMessageDeliveryState
@@ -212,6 +213,7 @@ public struct BotMessageDelivery: Codable, Equatable, Sendable, Identifiable {
     receiverProfileID: UUID,
     channelID: UUID,
     body: String,
+    expectsReply: Bool? = nil,
     projectContext: ConversationProjectContext? = nil,
     trust: BotMessageTrust,
     hopCount: Int = 0,
@@ -231,6 +233,7 @@ public struct BotMessageDelivery: Codable, Equatable, Sendable, Identifiable {
     self.channelID = channelID
     self.projectContext = projectContext
     self.body = body
+    self.expectsReply = expectsReply
     self.trust = trust
     self.hopCount = hopCount
     self.state = state

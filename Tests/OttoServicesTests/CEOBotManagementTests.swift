@@ -122,6 +122,7 @@ struct CEOBotManagementTests {
       )
     )
     #expect(created.name == "Pulse")
+    #expect(created.permissionMode == "workspaceWrite")
     #expect(created.sectionName == "Launch")
     #expect(services.controlListSections().sections.map(\.name) == ["Launch"])
 
@@ -215,5 +216,42 @@ struct CEOBotManagementTests {
     #expect(texts.contains("I asked Atlas — waiting for their reply."))
     #expect(texts.contains("Atlas (CEO) says it is 13:33 GMT."))
     #expect(!texts.contains { $0.hasPrefix("Message from 🤖") })
+  }
+
+  @Test("bot.create accepts valid permissionMode values and rejects invalid ones")
+  func botCreatePermissionMode() throws {
+    let (services, root) = makeServices()
+    defer { try? FileManager.default.removeItem(at: root) }
+
+    let designer = try services.controlCreateBot(
+      BotCreateInput(
+        name: "Web Designer",
+        responsibility: "Design web pages",
+        provider: "Claude Code",
+        permissionMode: "unrestricted"
+      )
+    )
+    #expect(designer.permissionMode == "unrestricted")
+    #expect(services.agentProfiles.profile(id: designer.profileID)?.permissionMode == "unrestricted")
+
+    let auditor = try services.controlCreateBot(
+      BotCreateInput(
+        name: "Auditor",
+        responsibility: "Audit logs",
+        permissionMode: "read_only"
+      )
+    )
+    #expect(auditor.permissionMode == "readOnly")
+    #expect(services.agentProfiles.profile(id: auditor.profileID)?.permissionMode == "readOnly")
+
+    #expect(throws: (any Error).self) {
+      _ = try services.controlCreateBot(
+        BotCreateInput(
+          name: "Bad",
+          responsibility: "Nope",
+          permissionMode: "superadmin"
+        )
+      )
+    }
   }
 }

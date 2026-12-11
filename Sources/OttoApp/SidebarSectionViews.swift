@@ -288,14 +288,31 @@ struct SidebarBotRowLabel<Avatar: View>: View {
   let avatarSize: CGFloat
   @ViewBuilder let avatar: () -> Avatar
 
+  private var runningAccent: Color {
+    Color(red: 0.28, green: 0.84, blue: 0.58)
+  }
+
   var body: some View {
     HStack(spacing: 9) {
       ZStack(alignment: .bottomTrailing) {
         avatar()
           .frame(width: avatarSize, height: avatarSize)
+          .overlay {
+            if running && !needsYou {
+              Circle()
+                .stroke(runningAccent.opacity(0.85), lineWidth: 1.75)
+                .shadow(color: runningAccent.opacity(0.45), radius: 4)
+            }
+          }
         if needsYou {
           Circle()
             .fill(palette.cyan)
+            .frame(width: 8, height: 8)
+            .overlay(Circle().stroke(palette.ink, lineWidth: 1.5))
+            .offset(x: 2, y: 2)
+        } else if running {
+          Circle()
+            .fill(runningAccent)
             .frame(width: 8, height: 8)
             .overlay(Circle().stroke(palette.ink, lineWidth: 1.5))
             .offset(x: 2, y: 2)
@@ -306,6 +323,12 @@ struct SidebarBotRowLabel<Avatar: View>: View {
           OttoWeightStableText(
             name, size: 13, active: active,
             activeColor: palette.paper, restingColor: palette.paper.opacity(0.88))
+          if running && !needsYou {
+            Circle()
+              .fill(runningAccent)
+              .frame(width: 5.5, height: 5.5)
+              .shadow(color: runningAccent.opacity(0.55), radius: 3)
+          }
           if let roleTag, !roleTag.isEmpty {
             Text(roleTag)
               .font(.ottoDisplay(9.5).weight(.medium))
@@ -324,7 +347,11 @@ struct SidebarBotRowLabel<Avatar: View>: View {
         }
         Text(preview)
           .font(.ottoDisplay(11))
-          .foregroundStyle(needsYou ? palette.cyan.opacity(0.9) : palette.muted)
+          .foregroundStyle(
+            needsYou
+              ? palette.cyan.opacity(0.9)
+              : (running ? runningAccent.opacity(0.92) : palette.muted)
+          )
           .lineLimit(1)
           .truncationMode(.tail)
       }

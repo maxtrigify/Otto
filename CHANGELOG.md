@@ -4,6 +4,23 @@ All notable changes to Otto (called Muse before 0.2.0) are documented here. Each
 published verbatim as the in-app update notes and on the download site, so write for users:
 lead with what they can now do, not how it was implemented.
 
+## 0.2.23 — 2026-12-10
+
+### New
+
+- **Live isolated-ticket status and Chief delegations bar.** See at a glance when bots are actively working on delegated tickets across the sidebar, conversation header, and Side Agent Dock — plus a Chief delegations bar that tracks every active handoff in real time.
+- **Isolated per-ticket execution threads.** Ticket runs now execute in their own isolated threads instead of cluttering a bot's main DM conversation, while keeping full support for scoped cancellation (`ticket.cancel`), interrupting a running bot (`bot.interrupt`), and resource locks so two tickets never collide on the same workspace or file.
+- **Evidence-backed QA verification for tickets.** CEO and ticket quality checks now verify results against real workspace evidence before signing off.
+
+### Improved
+
+- **Faster, smarter CEO orchestration.** Two-speed delegation lets Chief handle quick questions directly while spinning up isolated ticket threads for heavier work, with inline chat approvals, `bot.message` parity, `permissionMode` support when hiring bots, and expanded 16 KB ticket handoff context.
+
+### Fixed
+
+- **Photo and image uploads in bot chats and Side Dock.** Attaching and sending images to bots and teams now works reliably across the main chat composer and the Side Agent Dock.
+- **Cleaner stopped-run status.** Stopping or canceling a delegated run no longer surfaces noisy `SIGTERM` error messages.
+
 ## 0.2.22 — 2026-12-08
 
 ### New

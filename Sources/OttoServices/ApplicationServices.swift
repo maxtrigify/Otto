@@ -440,8 +440,18 @@ public final class ApplicationServices: ObservableObject {
   private var ticketsForwarding: AnyCancellable?
   private var sidebarSectionsForwarding: AnyCancellable?
   /// Tests stand in for handing a ticket to a bot: profile, the message and the hidden brief.
-  /// Returns the chat the work runs in. Nil in the app, where the bot's own chat is used.
+  /// Returns the chat the work runs in. Nil in the app, where an isolated ticket thread is used.
   var ticketDispatchOverride: (@MainActor (UUID, String, String) async throws -> UUID)?
+  var botMessageOpenChannelOverride: (@MainActor (AgentProfile) async throws -> UUID)?
+  /// Test hook: intercepts the raw node spawn inside `ensureTicketExecutionNode` while preserving
+  /// all ticket-thread binding, sidebar hiding, and routing logic.
+  var ticketNodeSpawnOverride:
+    (@MainActor (AgentSpawnProviderInput, ToolContext) async throws -> UUID)?
+  /// Test hook: intercepts `sendPrompt` inside `sendToTicketBot` so tests can assert the exact
+  /// target node ID for ticket execution vs. reviewer/creator returns.
+  var ticketPromptDeliveryOverride: (@MainActor (UUID, String, String) async throws -> Void)?
+  /// Tests stand in for interrupting a bot's active node. Nil in the app, which calls `interrupt(agentID:)`.
+  var botInterruptOverride: (@MainActor (UUID) async throws -> Void)?
   /// How long a ticket waits for its bot to take the brief before saying it didn't arrive.
   var ticketDispatchTimeout: Duration = .seconds(90)
   /// Tests stand in for the checker model. Nil in the app, which calls the picked model.
@@ -1430,7 +1440,7 @@ public final class ApplicationServices: ObservableObject {
   ) async throws -> UUID {
     if !forceNew,
       let existing = store.activeCanvas.nodes.first(where: {
-        $0.agentDefinition?.profileID == profile.id
+        $0.agentDefinition?.profileID == profile.id && !office.boundSessionIDs.contains($0.id)
       })
     {
       store.dispatch(.setNodePresentation(id: existing.id, presentation: .conversation))
@@ -1488,7 +1498,7 @@ public final class ApplicationServices: ObservableObject {
       throw ToolRegistryError.invalidInput("No custom agent named \(name) exists")
     }
     let existing = store.activeCanvas.nodes.first {
-      $0.agentDefinition?.profileID == profile.id
+      $0.agentDefinition?.profileID == profile.id && !office.boundSessionIDs.contains($0.id)
     }
     let canvas = store.activeCanvas
     let offset = Double(canvas.nodes.count * 22)
@@ -1594,7 +1604,9 @@ public final class ApplicationServices: ObservableObject {
   }
 
   func nodeID(forProfile profileID: UUID) -> UUID? {
-    store.activeCanvas.nodes.first { $0.agentDefinition?.profileID == profileID }?.id
+    store.activeCanvas.nodes.first {
+      $0.agentDefinition?.profileID == profileID && !office.boundSessionIDs.contains($0.id)
+    }?.id
   }
 
   private func uniqueProfileCopyName(for name: String) -> String {
@@ -1699,15 +1711,46 @@ public final class ApplicationServices: ObservableObject {
   public func botRoster() -> [BotRosterEntry] {
     // The roster is projected exclusively from saved profiles. Ephemeral turn helpers live in
     // their parent run and cannot surface here or gain profile-scoped state by delegation.
-    agentProfiles.activeProfiles.map { profile in
+    var activeTicketsByBot: [UUID: [Ticket]] = [:]
+    for ticket in tickets.all where ticket.status == .doing {
+      if let botID = ticket.assigneeProfileID {
+        activeTicketsByBot[botID, default: []].append(ticket)
+      }
+    }
+    return agentProfiles.activeProfiles.map { profile in
       let nodeID =
         nodeID(forProfile: profile.id)
         ?? liveAgentNodeID(botChannels.canonicalChannel(for: profile.id)?.nodeID)
-      let needsYou = attentionItems.contains {
-        $0.nodeID == nodeID && ($0.state == .waitingUser || $0.state == .waitingPermission)
+      let activeTickets = (activeTicketsByBot[profile.id] ?? []).sorted {
+        ($0.dispatchedAt ?? $0.updatedAt) > ($1.dispatchedAt ?? $1.updatedAt)
       }
+      let activeTicketNodeIDs = Set(activeTickets.compactMap(\.activeExecutionNodeID))
+      let trackedNodeIDs: Set<UUID> = {
+        var ids = activeTicketNodeIDs
+        if let nodeID { ids.insert(nodeID) }
+        return ids
+      }()
+      let needsYou = attentionItems.contains {
+        trackedNodeIDs.contains($0.nodeID)
+          && ($0.state == .waitingUser || $0.state == .waitingPermission)
+      }
+      let activeTicketWorking = activeTickets.contains { ticket in
+        guard let execID = ticket.activeExecutionNodeID else { return ticket.dispatchedAt != nil }
+        let state = fleetStore.snapshot(for: execID)?.state
+        if state == .working || state == .starting { return true }
+        return ticket.dispatchedAt != nil && state != .failed && state != .stopped && state != .interrupted
+      }
+      let canonicalLifecycle = nodeID.flatMap { fleetStore.snapshot(for: $0)?.state }
+      let effectiveLifecycle: AgentLifecycleState? = {
+        if activeTicketWorking && canonicalLifecycle != .working && canonicalLifecycle != .starting {
+          return .working
+        }
+        return canonicalLifecycle
+      }()
       let preview: String
-      if let snapshot = nodeID.flatMap({ fleetStore.snapshot(for: $0) }) {
+      if let activeTicket = activeTickets.first, activeTicketWorking {
+        preview = "Working on \(activeTicket.label) · \(activeTicket.title)"
+      } else if let snapshot = nodeID.flatMap({ fleetStore.snapshot(for: $0) }) {
         if let result = snapshot.result?.trimmingCharacters(in: .whitespacesAndNewlines),
           !result.isEmpty
         {
@@ -1728,8 +1771,8 @@ public final class ApplicationServices: ObservableObject {
         presence: botPresence.presence(for: profile.id),
         needsYou: needsYou,
         avatarState: Self.botAvatarState(
-          lifecycle: nodeID.flatMap { fleetStore.snapshot(for: $0)?.state },
-          hasRuntimeIdentity: nodeID != nil,
+          lifecycle: effectiveLifecycle,
+          hasRuntimeIdentity: nodeID != nil || !activeTicketNodeIDs.isEmpty,
           needsYou: needsYou
         ),
         preview: preview
@@ -1874,7 +1917,9 @@ public final class ApplicationServices: ObservableObject {
 
   func controlOpenBot(_ target: String) async throws -> BotOpenOutput {
     let profile = try resolveControlBot(target)
-    let existing = store.activeCanvas.nodes.first { $0.agentDefinition?.profileID == profile.id }
+    let existing = store.activeCanvas.nodes.first {
+      $0.agentDefinition?.profileID == profile.id && !office.boundSessionIDs.contains($0.id)
+    }
     let canvas = store.activeCanvas
     let point = WorldPoint(x: canvas.viewport.centerX - 170, y: canvas.viewport.centerY - 100)
     let agentID = try await openAgentProfile(profile, at: point)
@@ -3706,7 +3751,8 @@ public final class ApplicationServices: ObservableObject {
       }
     }
     if let observability {
-      try? await observability.recordRuntimeEvent(event, provider: snapshot.provider)
+      try? await observability.recordRuntimeEvent(
+        event, provider: snapshot.provider, agentState: snapshot.state)
       // Output chunks arrive per PTY read — often hundreds per second. The diagnostics timeline
       // ignores them, and run history only changes on lifecycle transitions.
       if !isOutputChunk {
@@ -3832,7 +3878,8 @@ public final class ApplicationServices: ObservableObject {
       canvas.nodes.compactMap { node -> (UUID, UUID)? in
         guard let definition = node.agentDefinition,
           definition.provider != .shell,
-          node.status == .stopped
+          node.status == .stopped,
+          !office.ticketRunNodeIDs.contains(node.id)
         else { return nil }
         return (canvas.id, node.id)
       }
@@ -4038,6 +4085,17 @@ public final class ApplicationServices: ObservableObject {
     if let routineID, let routine = routines.routine(id: routineID) {
       return "Automation “\(Self.sourceExcerpt(routine.name))”"
     }
+    if let key = office.binding(of: nodeID), key.hasPrefix("ticket:"),
+      let ticketID = UUID(uuidString: String(key.dropFirst("ticket:".count))),
+      let ticket = tickets.ticket(id: ticketID)
+    {
+      if let assignee = ticket.assigneeProfileID,
+        let profile = agentProfiles.activeProfiles.first(where: { $0.id == assignee })
+      {
+        return "Ticket \(ticket.label) (@\(profile.handle))"
+      }
+      return "Ticket \(ticket.label)"
+    }
     if let bot = botRoster().first(where: { $0.nodeID == nodeID }) {
       return "@\(bot.profile.handle)"
     }
@@ -4057,6 +4115,9 @@ public final class ApplicationServices: ObservableObject {
     }
     if let key = office.binding(of: nodeID), key.hasPrefix("automation-run:") {
       return "routine:\(key.dropFirst("automation-run:".count))"
+    }
+    if let key = office.binding(of: nodeID), key.hasPrefix("ticket:") {
+      return key
     }
     return "node:\(nodeID.uuidString)"
   }

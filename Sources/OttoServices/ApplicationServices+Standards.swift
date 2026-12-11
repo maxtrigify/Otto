@@ -85,16 +85,18 @@ extension ApplicationServices {
   /// One pass of the checker over a ticket's handed-back work.
   func checkWork(_ ticket: Ticket) async throws -> StandardsCheck {
     let list = standardsToCheck(ticket)
+    guard !list.isEmpty else {
+      return StandardsCheck(checker: "Skipped (no standards)", attempt: ticket.checksThisRound, verdicts: [])
+    }
     guard let model = await checkerModel(forBot: ticket.assigneeProfileID) else {
       throw StandardsCheckError.noChecker
     }
     let judge = try await standardsJudge(for: model)
-    let result = ticket.result ?? ""
-    let facts = await StandardsChecker.facts(forResult: result, workspacePath: workspacePath)
+    let evidence = await StandardsChecker.gatherEvidence(for: ticket, workspacePath: workspacePath)
     let reply = try await judge.ask(
       system: StandardsChecker.checkInstructions,
       prompt: StandardsChecker.checkPrompt(
-        brief: ticket.brief, result: result, facts: facts, standards: list.map(\.text)))
+        brief: ticket.brief, evidence: evidence, standards: list.map(\.text)))
     let verdicts = try StandardsChecker.parseVerdicts(reply, standards: list)
     return StandardsCheck(
       checker: model.label + (model.sameFamily ? " (same family as the bot)" : ""),
@@ -104,6 +106,20 @@ extension ApplicationServices {
   /// Checks handed-back work, then sends failures back to the bot or the work on to review.
   func runStandardsCheck(ticketID: UUID) async {
     guard let ticket = tickets.ticket(id: ticketID), ticket.isChecking else { return }
+    // Skip cleanly (0ms) when a ticket has no standards to check.
+    if standardsToCheck(ticket).isEmpty {
+      guard
+        let moved = try? tickets.update(
+          id: ticketID,
+          { ticket in
+            ticket.checking = nil
+            ticket.status = .review
+          })
+      else { return }
+      await handToReviewer(moved)
+      await dispatchQueuedTicketsForReleasedResources(of: moved)
+      return
+    }
     let check: StandardsCheck
     do {
       check = try await checkWork(ticket)
@@ -122,6 +138,7 @@ extension ApplicationServices {
           })
       else { return }
       await handToReviewer(moved)
+      await dispatchQueuedTicketsForReleasedResources(of: moved)
       return
     }
     let tooManyTries = check.attempt >= StandardsChecker.maximumChecksPerRound
@@ -144,6 +161,7 @@ extension ApplicationServices {
     else { return }
     guard sendBack else {
       await handToReviewer(updated)
+      await dispatchQueuedTicketsForReleasedResources(of: updated)
       return
     }
     let fixes = check.failures.map { "- \($0.standard)\n  What's wrong: \($0.evidence)" }

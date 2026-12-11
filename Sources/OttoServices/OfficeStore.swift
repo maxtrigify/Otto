@@ -552,10 +552,19 @@ public final class OfficeStore: ObservableObject {
   public static func automationRunKey(_ routineID: UUID) -> String {
     "automation-run:\(routineID.uuidString)"
   }
+  /// The isolated execution node bound to a single ticket, hidden from the main sidebar.
+  public static func ticketRunKey(_ ticketID: UUID) -> String {
+    "ticket:\(ticketID.uuidString)"
+  }
 
   /// Agents doing a card's background update. They are never shown as sessions.
   public var cardRunNodeIDs: Set<UUID> {
     Set(state.sessions.filter { $0.key.hasPrefix("card-run:") }.values)
+  }
+
+  /// Isolated execution nodes bound to tickets. Kept out of the main sidebar and bot DM lookup.
+  public var ticketRunNodeIDs: Set<UUID> {
+    Set(state.sessions.filter { $0.key.hasPrefix("ticket:") }.values)
   }
 
   // MARK: Helpers

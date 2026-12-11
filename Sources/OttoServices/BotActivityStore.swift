@@ -125,8 +125,12 @@ public final class BotActivityStore: ObservableObject {
     case .agentRunFailed: state = .failed
     case .agentExited:
       // Process exit is transport cleanup, not a second run outcome. A clean provider exit after
-      // `agent.run_completed` must not turn completed work back into a failure.
+      // `agent.run_completed` or an intentional Otto stop (e.g. SIGTERM 143 during cold-start
+      // recycle or model switch) must not surface as a false "Work failed" notification.
       guard event.exitCode != 0 else { return nil }
+      guard event.state != .stopped, event.state != .interrupted, event.state != .done else {
+        return nil
+      }
       state = .failed
     default: return nil
     }

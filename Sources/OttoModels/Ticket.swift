@@ -12,6 +12,8 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
     /// The bot handed its work back and the reviewer has not decided yet.
     case review
     case done
+    /// Cancelled before completion; any held resource locks are released.
+    case cancelled
   }
 
   /// Someone who can create or review a ticket.
@@ -38,6 +40,8 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
       case problem
       /// Otto's checker went over the work against the standards before review.
       case checked
+      /// The ticket was cancelled before completion.
+      case cancelled
 
       /// A newer Otto's event kind reads as a plain note, so the file still opens.
       public init(from decoder: Decoder) throws {
@@ -79,6 +83,8 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
   public var question: String?
   /// The chat the work is happening in, so the ticket can open it.
   public var agentNodeID: UUID?
+  /// The dedicated isolated execution node bound to this ticket (distinct from the bot's canonical DM).
+  public var executionNodeID: UUID?
   /// When the brief last reached the bot; a finished turn after this with no report is flagged.
   public var dispatchedAt: Date?
   /// Set while a ticket the CEO handed out waits for the person to start it.
@@ -89,6 +95,10 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
   public var checks: [StandardsCheck]?
   /// Handed back and being checked; it reaches the reviewer when the check is done.
   public var checking: Bool?
+  /// Optional shared resources this ticket locks while `.doing` (e.g. `["browser"]`, `["workspace:website"]`).
+  public var resources: [String]?
+  /// Normalized resource keys currently blocking this ticket from starting.
+  public var waitingOnResources: [String]?
   public var events: [Event]
   public var createdAt: Date
   public var updatedAt: Date
@@ -98,6 +108,7 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
     id: UUID = UUID(), number: Int = 0, title: String, task: String, limits: String? = nil,
     handsBack: String? = nil, status: Status = .todo, assigneeProfileID: UUID? = nil,
     reviewer: Party = .person, creator: Party = .person, parentID: UUID? = nil,
+    resources: [String]? = nil,
     events: [Event] = [], createdAt: Date = .now, updatedAt: Date = .now
   ) {
     self.id = id
@@ -111,16 +122,23 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
     self.reviewer = reviewer
     self.creator = creator
     self.parentID = parentID
+    self.resources = resources
     self.events = events
     self.createdAt = createdAt
     self.updatedAt = updatedAt
   }
 
   public var label: String { "T-\(number)" }
-  public var isOpen: Bool { status != .done }
+  /// The execution node running this ticket (isolated thread when present, else legacy agentNodeID).
+  public var activeExecutionNodeID: UUID? { executionNodeID ?? agentNodeID }
+  public var isOpen: Bool { status != .done && status != .cancelled }
   /// The bot stopped without saying whether it finished.
   public var isUnreported: Bool { status == .doing && events.last?.kind == .unreported }
   public var isChecking: Bool { checking == true }
+  /// Waiting in the queue for one or more resource locks held by another active ticket.
+  public var isWaitingOnResources: Bool {
+    status == .todo && assigneeProfileID != nil && !(waitingOnResources ?? []).isEmpty
+  }
   /// The newest check, shown on the ticket.
   public var latestCheck: StandardsCheck? { checks?.last }
   /// How many times the current hand-back has been checked: counted since the person last sent
@@ -135,7 +153,9 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
   public var isStarting: Bool { status == .doing && dispatchedAt == nil }
   /// It has an owner but the brief never reached them: the bot couldn't be started, or Otto
   /// closed first.
-  public var isUndelivered: Bool { status == .todo && assigneeProfileID != nil && !isHeld }
+  public var isUndelivered: Bool {
+    status == .todo && assigneeProfileID != nil && !isHeld && !isWaitingOnResources
+  }
   /// The CEO wants to give this to a bot, and the person asked to be the one who starts it.
   public var isHeld: Bool { status == .todo && assigneeProfileID != nil && awaitingGoAhead == true }
   /// Waiting on the person: their review, their answer, a bot that went quiet, or a brief
@@ -146,7 +166,7 @@ public struct Ticket: Codable, Identifiable, Sendable, Equatable {
     case .blocked: true
     case .doing: isUnreported
     case .todo: isUndelivered || isHeld
-    case .done: false
+    case .done, .cancelled: false
     }
   }
 

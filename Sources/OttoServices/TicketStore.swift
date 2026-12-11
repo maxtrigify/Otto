@@ -37,7 +37,9 @@ public final class TicketStore: ObservableObject {
   public nonisolated static let openLimit = 200
   /// A ticket, its sub-tickets and theirs. Deeper than this is a sign of runaway splitting.
   public nonisolated static let maximumDepth = 3
-  public nonisolated static let maximumTextCharacters = 4_000
+  public nonisolated static let maximumTextCharacters = 16_000
+  /// Finished ticket results can be full reports or tables without getting clipped mid-section.
+  public nonisolated static let maximumResultCharacters = maximumTextCharacters
   public nonisolated static let maximumEvents = 200
   /// Finished tickets are kept this long, then dropped when a new one is added.
   public nonisolated static let doneRetention: TimeInterval = 60 * 86_400
@@ -137,6 +139,10 @@ public final class TicketStore: ObservableObject {
 
   nonisolated static func clip(_ text: String) -> String {
     String(text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(maximumTextCharacters))
+  }
+
+  nonisolated static func clipResult(_ text: String) -> String {
+    clip(text)
   }
 
   private func persist(_ next: State) throws {

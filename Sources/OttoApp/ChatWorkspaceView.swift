@@ -2185,9 +2185,69 @@ struct ChatWorkspaceView: View {
         waitingTerminals: waitingTerminalNotices(owner: node.id),
         openTerminal: { services.revealTerminal($0) },
         voiceInsertion: isSelected ? voice.chatVoiceInsertion : nil,
-        consumeVoiceInsertion: { voice.consumeChatVoiceInsertion($0) }
+        consumeVoiceInsertion: { voice.consumeChatVoiceInsertion($0) },
+        activeDelegations: activeDelegations(for: node),
+        onWatchDelegation: { ticketID in
+          if let ticket = services.tickets.ticket(id: ticketID),
+            let execNodeID = ticket.activeExecutionNodeID
+          {
+            openTicketChat(execNodeID)
+          } else {
+            ceoTicketSelection = ticketID
+            if ceoInChat != nil {
+              ceoTab = .tickets
+            } else {
+              ticketSelection = ticketID
+              destination = .tickets
+            }
+          }
+        },
+        onStopDelegation: { ticketID in
+          Task {
+            _ = try? await services.cancelTicket(
+              id: ticketID, reason: "Stopped from chat", by: .person)
+          }
+        }
       )
       .id(node.id)
+    }
+  }
+
+  private func activeDelegations(for node: OttoNode) -> [ActiveDelegationItem] {
+    guard let profileID = selectedEntry?.profile.id,
+      services.isCEO(profileID) || selectedEntry?.nodeID == node.id
+    else { return [] }
+    let isChief = services.isCEO(profileID)
+    let active = services.tickets.all.filter { ticket in
+      guard ticket.status == .doing || ticket.isWaitingOnResources else { return false }
+      guard let assigneeID = ticket.assigneeProfileID, assigneeID != profileID else { return false }
+      if isChief { return true }
+      return ticket.creator == .bot(profileID) || ticket.reviewer == .bot(profileID)
+    }.sorted { ($0.dispatchedAt ?? $0.createdAt) < ($1.dispatchedAt ?? $1.createdAt) }
+    return active.map { ticket in
+      let assigneeName: String = {
+        if let botID = ticket.assigneeProfileID,
+          let profile = services.agentProfiles.profile(id: botID)
+        {
+          return profile.name
+        }
+        return "Bot"
+      }()
+      let execNodeID = ticket.activeExecutionNodeID
+      let needsUser = execNodeID.map { id in
+        services.attentionItems.contains {
+          $0.nodeID == id && ($0.state == .waitingUser || $0.state == .waitingPermission)
+        }
+      } ?? false
+      return ActiveDelegationItem(
+        id: ticket.id,
+        label: ticket.label,
+        title: ticket.title,
+        assigneeName: assigneeName,
+        startedAt: ticket.dispatchedAt ?? ticket.createdAt,
+        waitingOnResources: ticket.waitingOnResources ?? [],
+        needsUser: needsUser
+      )
     }
   }
 
@@ -3360,10 +3420,23 @@ struct ChatWorkspaceView: View {
   /// too because that store is what this view observes, so the spinner tracks live turns.
   private func isBotRunning(_ entry: BotRosterEntry) -> Bool {
     if entry.avatarState == .working { return true }
-    guard let nodeID = entry.nodeID,
-      let status = allAgentNodes.first(where: { $0.id == nodeID })?.status
-    else { return false }
-    return status == .working || status == .starting
+    if let nodeID = entry.nodeID,
+      let status = allAgentNodes.first(where: { $0.id == nodeID })?.status,
+      status == .working || status == .starting
+    {
+      return true
+    }
+    let activeTicketNodeIDs = Set(
+      services.tickets.all
+        .filter { $0.status == .doing && $0.assigneeProfileID == entry.profile.id }
+        .compactMap(\.activeExecutionNodeID)
+    )
+    if !activeTicketNodeIDs.isEmpty {
+      return allAgentNodes.contains {
+        activeTicketNodeIDs.contains($0.id) && ($0.status == .working || $0.status == .starting)
+      }
+    }
+    return false
   }
 
   private func teamTitle(_ channel: BotChannel) -> String {
@@ -3654,6 +3727,7 @@ struct ChatWorkspaceView: View {
     return TeamComposerView(
       channel: channel,
       memberProfiles: members,
+      workspacePath: services.defaultWorkspacePath,
       teamError: teamError,
       teamNotice: teamNotice
     ) { text, prose, hasMentions in
@@ -4418,9 +4492,13 @@ struct ChatWorkspaceView: View {
   /// conversation selection because the focused canvas card is intentionally offstage here.
   private func applyFocusedAgentTarget(_ target: ChatFocusedAgentTarget) {
     if onWorkPage { return }
-    // Automation runs are background work: starting one must not pull the person into it.
+    // Automation runs and isolated ticket threads are background work: starting one must not pull
+    // the person into it.
     if services.isStartingAutomationRun { return }
-    if case .session(_, let nodeID) = target, boundHelperIDs.contains(nodeID) { return }
+    switch target {
+    case .session(_, let nodeID), .bot(_, let nodeID):
+      if boundHelperIDs.contains(nodeID) { return }
+    }
     destination = .conversation
     switch target {
     case .session(let canvasID, let nodeID):

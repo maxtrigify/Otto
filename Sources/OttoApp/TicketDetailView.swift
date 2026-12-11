@@ -81,7 +81,7 @@ struct TicketDetailView: View {
         .font(.ottoDisplay(12.5))
       }
       Spacer(minLength: 12)
-      if let nodeID = ticket.agentNodeID {
+      if let nodeID = ticket.activeExecutionNodeID {
         Button {
           openAgent(nodeID)
         } label: {
@@ -124,6 +124,7 @@ struct TicketDetailView: View {
     case .blocked: return "\(ownerName) is stuck and needs you"
     case .review: return "handed back · \(reviewerName) to check"
     case .done: return "done"
+    case .cancelled: return "cancelled"
     }
   }
 
@@ -131,10 +132,11 @@ struct TicketDetailView: View {
     roster.first { $0.profile.id == ticket.assigneeProfileID }
   }
   private var ownerName: String { ownerEntry?.profile.name ?? "Nobody" }
-  /// The bot's own chat is stopped on a permission prompt or a question while it works this.
+  /// The ticket's execution thread (or bot's own chat) is stopped on a permission prompt or a
+  /// question while it works this.
   private var ownerWaiting: AgentAttentionItem? {
     guard ticket.status == .doing else { return nil }
-    let nodeID = ownerEntry?.nodeID ?? ticket.agentNodeID
+    let nodeID = ticket.activeExecutionNodeID ?? ownerEntry?.nodeID
     return services.attentionItems.first {
       $0.nodeID == nodeID && ($0.state == .waitingPermission || $0.state == .waitingUser)
     }
@@ -354,7 +356,7 @@ struct TicketDetailView: View {
               .padding(.horizontal, 12).padding(.vertical, 6)
           }
           .buttonStyle(OttoPrimaryButtonStyle())
-          if let nodeID = ticket.agentNodeID {
+          if let nodeID = ticket.activeExecutionNodeID {
             Button("Open chat") { openAgent(nodeID) }.buttonStyle(TicketPillButtonStyle())
           }
           Button("Mark as done") { decide(approve: true, note: "Closed by you.") }
@@ -598,11 +600,15 @@ struct TicketDetailView: View {
   private var statusWord: String {
     switch ticket.status {
     case .todo:
-      ticket.isHeld ? "Waiting to start" : ticket.isUndelivered ? "Not delivered" : "To do"
+      ticket.isHeld
+        ? "Waiting to start"
+        : ticket.isWaitingOnResources
+          ? "Queued" : ticket.isUndelivered ? "Not delivered" : "To do"
     case .doing: ticket.isStarting ? "Starting" : ticket.isUnreported ? "Went quiet" : "Doing"
     case .blocked: "Stuck"
     case .review: "In review"
     case .done: "Done"
+    case .cancelled: "Cancelled"
     }
   }
 
@@ -610,12 +616,13 @@ struct TicketDetailView: View {
     let owner = roster.first { $0.profile.id == child.assigneeProfileID }?.profile.name
     let state: String =
       switch child.status {
-      case .todo: "not started"
+      case .todo: child.isWaitingOnResources ? "queued" : "not started"
       case .doing: child.isUnreported ? "went quiet" : "working"
       case .blocked: "stuck, needs you"
       case .review:
         child.reviewer == .person ? "waiting on you" : "in review"
       case .done: "done"
+      case .cancelled: "cancelled"
       }
     return [owner, state].compactMap { $0 }.joined(separator: " · ")
   }
@@ -813,6 +820,7 @@ private struct TicketEventRow: View {
     case .sentBack: "\(name) sent it back"
     case .unreported, .problem: event.text
     case .checked: "Otto’s checker: \(event.text)"
+    case .cancelled: "\(name) cancelled it"
     }
   }
 
@@ -821,6 +829,8 @@ private struct TicketEventRow: View {
     switch event.kind {
     case .note, .blocked, .answered, .sentBack:
       return event.text.isEmpty ? nil : event.text
+    case .cancelled:
+      return event.text == "Cancelled." || event.text.isEmpty ? nil : event.text
     case .approved:
       return ["Approved.", "Closed by you."].contains(event.text) || event.text.isEmpty
         ? nil : event.text

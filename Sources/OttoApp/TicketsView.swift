@@ -409,9 +409,13 @@ private struct TicketRow: View {
       if ticket.isHeld {
         return "Waiting for you to start it for \(ownerName)"
       }
+      if ticket.isWaitingOnResources {
+        let locked = (ticket.waitingOnResources ?? []).joined(separator: ", ")
+        return "Queued for \(ownerName) · waiting on \(locked)"
+      }
       return ticket.assigneeProfileID == nil
         ? "Nobody owns this yet" : "This didn’t reach \(ownerName). Open it to send it again."
-    case .done:
+    case .done, .cancelled:
       return ""
     }
   }
@@ -489,7 +493,7 @@ struct TicketStatusDot: View {
         } else {
           Circle().strokeBorder(palette.cyan, lineWidth: 1.5)
         }
-      case .done:
+      case .done, .cancelled:
         Circle().fill(palette.muted.opacity(0.4))
       }
     }

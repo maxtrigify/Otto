@@ -358,7 +358,9 @@ struct CEOTests {
       })
     #expect(powers.contains { $0.level == .asks && $0.text.contains("Everything else") })
     #expect(
-      ApplicationServices.ceoTicketTools == ["ticket.create", "ticket.assign", "ticket.review"])
+      ApplicationServices.ceoTicketTools == [
+        "ticket.create", "ticket.assign", "ticket.review", "ticket.cancel", "bot.interrupt",
+      ])
 
     // What "never" promises is what the ticket rules actually refuse.
     let chief = Ticket.Party.bot(harness.chief.id)
@@ -368,5 +370,55 @@ struct CEOTests {
       try await services.reviewTicket(id: own.id, approve: true, by: chief)
     }
     #expect(services.tickets.ticket(id: own.id)?.status == .review)
+
+    // "Hire a new bot" is live and tracks the CEO's permission mode rather than saying "Not built yet."
+    let hirePower = try #require(powers.first { $0.text == "Hire a new bot" })
+    #expect(hirePower.level == .asks)
+    #expect(hirePower.detail?.contains("Not built yet") == false)
+    try services.setCEOPower(.everythingElse, choice: "unrestricted")
+    #expect(services.ceoPowers().first { $0.text == "Hire a new bot" }?.level == .does)
+  }
+
+  @Test("Two-speed CEO brief and chat-native approval preserve self-review guardrails")
+  func twoSpeedBriefAndChatNativeApproval() async throws {
+    let harness = try await Harness()
+    defer { harness.stop() }
+    let services = harness.services
+    try services.setCEO(profileID: harness.chief.id)
+
+    let brief = services.ceoBrief(profileID: harness.chief.id)
+    #expect(brief.contains("expectsReply: true"))
+    #expect(brief.contains("Do NOT create a parent self-ticket"))
+    #expect(brief.contains("humanApproved: true"))
+
+    let chief = Ticket.Party.bot(harness.chief.id)
+    let own = try await services.createTicket(title: "Design concept", assignee: harness.chief.id)
+    _ = try await services.completeTicket(id: own.id, result: "Ready for review.", by: chief)
+    #expect(services.tickets.ticket(id: own.id)?.status == .review)
+
+    // Without explicit humanApproved, CEO self-review stays blocked.
+    await #expect(throws: (any Error).self) {
+      try await services.reviewTicket(id: own.id, approve: true, by: chief)
+    }
+    // Non-CEO bots cannot use humanApproved.
+    await #expect(throws: (any Error).self) {
+      try await services.reviewTicket(
+        id: own.id, approve: true, note: "Looks good", by: .bot(harness.researcher.id),
+        humanApproved: true)
+    }
+    // send_back cannot bypass self-review even with humanApproved.
+    await #expect(throws: (any Error).self) {
+      try await services.reviewTicket(
+        id: own.id, approve: false, note: "Redo", by: chief, humanApproved: true)
+    }
+    // With explicit humanApproved: true, CEO cleanly closes the person-reviewed ticket in review.
+    try await services.reviewTicket(
+      id: own.id, approve: true, note: "User said: like it lets do it", by: chief,
+      humanApproved: true)
+    let closed = try #require(services.tickets.ticket(id: own.id))
+    #expect(closed.status == .done)
+    #expect(closed.events.last?.kind == .approved)
+    #expect(closed.events.last?.actor == .person)
+    #expect(closed.events.last?.text == "Approved in chat: User said: like it lets do it")
   }
 }

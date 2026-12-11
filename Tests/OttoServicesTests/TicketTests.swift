@@ -1,4 +1,5 @@
 import Foundation
+import OttoApplicationTools
 import OttoCore
 import OttoModels
 import OttoTools
@@ -420,5 +421,308 @@ struct TicketTests {
         "ticket.review", TicketReviewInput(ticket: label, decision: "approve"), person)
     }
     #expect(services.tickets.ticket(number: 2)?.status == .doing)
+  }
+
+  @Test("Ticket results preserve up to 16,000 characters and clip safely above the limit")
+  func resultTruncationLimit() async throws {
+    let harness = try await Harness()
+    defer { harness.stop() }
+    let services = harness.services
+    #expect(TicketStore.maximumTextCharacters == 16_000)
+
+    let medium = String(repeating: "a", count: 10_000)
+    let t1 = try await services.createTicket(title: "Long report", assignee: harness.researcher.id)
+    let done1 = try await services.completeTicket(
+      id: t1.id, result: medium, by: .bot(harness.researcher.id))
+    #expect(done1.result?.count == 10_000)
+
+    let huge = String(repeating: "b", count: 20_000)
+    let t2 = try await services.createTicket(title: "Huge report", assignee: harness.researcher.id)
+    let done2 = try await services.completeTicket(
+      id: t2.id, result: huge, by: .bot(harness.researcher.id))
+    #expect(done2.result?.count == 16_000)
+  }
+
+  @MainActor
+  private final class IsolatedThreadHarness {
+    let root: URL
+    let services: ApplicationServices
+    var spawnedInputs: [AgentSpawnProviderInput] = []
+    var deliveries: [(nodeID: UUID, message: String, hidden: String)] = []
+
+    init() async throws {
+      root = FileManager.default.temporaryDirectory.appending(path: "tickets-iso-\(UUID())")
+      services = ApplicationServices(store: CanvasStore(), workspacePath: root.path)
+      await services.start()
+      services.ticketNodeSpawnOverride = { [unowned self] input, context in
+        self.spawnedInputs.append(input)
+        return try await self.spawnMockNode(
+          provider: input.provider,
+          displayName: input.displayName ?? input.provider.rawValue,
+          profileID: input.profileID,
+          profileRevision: input.profileRevision,
+          profileInstructions: input.profileInstructions,
+          model: input.model,
+          actorID: context.actorID
+        )
+      }
+      services.ticketPromptDeliveryOverride = { [unowned self] nodeID, message, hidden in
+        self.deliveries.append((nodeID, message, hidden))
+      }
+    }
+
+    /// Creates a real canvas node + deterministic mock runtime for a bot's canonical DM channel.
+    func openCanonicalDM(for profile: AgentProfile) async throws -> UUID {
+      let nodeID = try await spawnMockNode(
+        provider: profile.provider,
+        displayName: profile.name,
+        profileID: profile.id,
+        profileRevision: profile.revision,
+        profileInstructions: profile.instructions,
+        model: profile.model,
+        actorID: "otto-ui"
+      )
+      _ = try services.botChannels.bindNode(profileID: profile.id, nodeID: nodeID)
+      return nodeID
+    }
+
+    private func spawnMockNode(
+      provider: AgentProvider,
+      displayName: String,
+      profileID: UUID?,
+      profileRevision: Int?,
+      profileInstructions: String?,
+      model: String?,
+      actorID: String
+    ) async throws -> UUID {
+      let canvasID = services.store.activeCanvas.id
+      let receipt = services.store.dispatch(
+        .createNode(kind: .agent, at: WorldPoint(x: 0, y: 0), parentAgentID: nil),
+        targetCanvasID: canvasID)
+      let nodeID = try #require(receipt.affectedNodeIDs.first)
+      if actorID.hasPrefix("ticket-") {
+        services.office.holdStartingRun(nodeID, owner: actorID)
+      }
+      services.store.dispatch(
+        .setNodeContent(id: nodeID, content: .agent(provider: provider)), targetCanvasID: canvasID)
+      services.store.dispatch(
+        .renameNode(id: nodeID, name: displayName), targetCanvasID: canvasID)
+      services.store.dispatch(
+        .setAgentDefinition(
+          id: nodeID,
+          definition: AgentDefinition(
+            provider: provider,
+            workingDirectory: root.path,
+            launchCommand: "mock",
+            permissionMode: "workspaceWrite",
+            model: model,
+            profileID: profileID,
+            profileRevision: profileRevision,
+            profileInstructions: profileInstructions
+          )),
+        targetCanvasID: canvasID)
+      _ = try await services.supervisor.spawnDeterministicMock(id: nodeID, canvasID: canvasID)
+      return nodeID
+    }
+
+    func stop() {
+      services.stop()
+      try? FileManager.default.removeItem(at: root)
+    }
+  }
+
+  @Test("Ticket dispatch runs in an isolated, sidebar-hidden thread distinct from the bot's canonical DM")
+  func isolatedTicketExecutionThread() async throws {
+    let harness = try await IsolatedThreadHarness()
+    defer { harness.stop() }
+    let services = harness.services
+
+    let specialist = try services.saveAgentProfile(
+      AgentProfile(
+        name: "Web Designer", instructions: "Design clean dark-mode pages.",
+        provider: .claudeCode, model: "claude-sonnet-4"))
+    let canonicalNodeID = try await harness.openCanonicalDM(for: specialist)
+
+    let ticket = try await services.createTicket(
+      title: "Design dark hero", task: "Build the dark hero section",
+      assignee: specialist.id)
+
+    let executionNodeID = try #require(ticket.executionNodeID)
+    #expect(ticket.agentNodeID == executionNodeID)
+    #expect(executionNodeID != canonicalNodeID)
+    #expect(harness.deliveries.last?.nodeID == executionNodeID)
+    // Bot's canonical DM stays untouched in roster and profile lookup.
+    #expect(services.nodeID(forProfile: specialist.id) == canonicalNodeID)
+    #expect(
+      services.botRoster().first(where: { $0.profile.id == specialist.id })?.nodeID
+        == canonicalNodeID)
+    // Isolated ticket thread is bound in OfficeStore (hidden from sidebar & session list)
+    // yet inspectable via ticketExecutionSession(ticketID:).
+    #expect(services.office.boundSessionIDs.contains(executionNodeID))
+    #expect(services.office.ticketRunNodeIDs.contains(executionNodeID))
+    #expect(services.office.session(path: OfficeStore.ticketRunKey(ticket.id)) == executionNodeID)
+    #expect(!services.controlSessionList().sessions.contains { $0.sessionID == executionNodeID })
+    #expect(services.ticketExecutionSession(ticketID: ticket.id) == executionNodeID)
+
+    // Specialist retains full profile identity, instructions, model, and ticket actor resolution.
+    let spawnInput = try #require(harness.spawnedInputs.first)
+    #expect(spawnInput.profileID == specialist.id)
+    #expect(spawnInput.profileInstructions == "Design clean dark-mode pages.")
+    #expect(spawnInput.model == "claude-sonnet-4")
+    #expect(spawnInput.displayName == "Web Designer · T-1")
+    let node = try #require(
+      services.store.snapshot.canvases.flatMap(\.nodes).first { $0.id == executionNodeID })
+    #expect(node.displayName == "Web Designer · T-1")
+    #expect(node.agentDefinition?.profileID == specialist.id)
+    #expect(services.profileID(forNode: executionNodeID) == specialist.id)
+    let toolContext = ToolContext(
+      actorID: "agent", scopes: [.canvasWrite, .agentRead], source: .agent,
+      sourceNodeID: executionNodeID)
+    #expect(services.ticketActor(toolContext) == .bot(specialist.id))
+  }
+
+  @Test("Two tickets on the same bot get distinct isolated threads and independent stall tracking")
+  func parallelTicketsOnSameBotAreIsolated() async throws {
+    let harness = try await IsolatedThreadHarness()
+    defer { harness.stop() }
+    let services = harness.services
+
+    let specialist = try services.saveAgentProfile(
+      AgentProfile(name: "Engineer", instructions: "Ship reliable code.", provider: .codex))
+    let canonicalNodeID = try await harness.openCanonicalDM(for: specialist)
+
+    let first = try await services.createTicket(title: "Fix billing bug", assignee: specialist.id)
+    let second = try await services.createTicket(title: "Add export CSV", assignee: specialist.id)
+
+    let firstNodeID = try #require(first.executionNodeID)
+    let secondNodeID = try #require(second.executionNodeID)
+    #expect(firstNodeID != secondNodeID)
+    #expect(firstNodeID != canonicalNodeID)
+    #expect(secondNodeID != canonicalNodeID)
+    #expect(services.office.ticketRunNodeIDs.contains(firstNodeID))
+    #expect(services.office.ticketRunNodeIDs.contains(secondNodeID))
+    #expect(harness.deliveries.map(\.nodeID) == [firstNodeID, secondNodeID])
+
+    // Stall watch on the canonical DM does not flag either isolated ticket.
+    services.flagUnreportedTickets(nodeID: canonicalNodeID, failed: false)
+    #expect(services.tickets.ticket(id: first.id)?.isUnreported == false)
+    #expect(services.tickets.ticket(id: second.id)?.isUnreported == false)
+
+    // Stall watch on T-1's isolated node flags only T-1, leaving T-2 untouched.
+    services.flagUnreportedTickets(nodeID: firstNodeID, failed: false)
+    #expect(services.tickets.ticket(id: first.id)?.isUnreported == true)
+    #expect(services.tickets.ticket(id: second.id)?.isUnreported == false)
+
+    // Answering T-1 reuses T-1's own isolated execution thread without spawning a third node.
+    try await services.answerTicket(id: first.id, text: "Carry on with billing.")
+    #expect(services.tickets.ticket(id: first.id)?.executionNodeID == firstNodeID)
+    #expect(services.tickets.ticket(id: first.id)?.isUnreported == false)
+    #expect(harness.deliveries.last?.nodeID == firstNodeID)
+    #expect(harness.spawnedInputs.count == 2)
+  }
+
+  @Test("Completing and approving a ticket notifies reviewer cleanly and stops the isolated process")
+  func completionReturnPathAndTerminalCleanup() async throws {
+    let harness = try await IsolatedThreadHarness()
+    defer { harness.stop() }
+    let services = harness.services
+
+    let chief = try services.saveAgentProfile(
+      AgentProfile(name: "Chief", instructions: "Lead the team.", provider: .claudeCode))
+    let designer = try services.saveAgentProfile(
+      AgentProfile(name: "Designer", instructions: "Create mockups.", provider: .claudeCode))
+    let chiefCanonicalNodeID = try await harness.openCanonicalDM(for: chief)
+    let designerCanonicalNodeID = try await harness.openCanonicalDM(for: designer)
+
+    let ticket = try await services.createTicket(
+      title: "Hero layout", assignee: designer.id, reviewer: .bot(chief.id),
+      creator: .bot(chief.id))
+    let designerTicketNodeID = try #require(ticket.executionNodeID)
+    #expect(designerTicketNodeID != chiefCanonicalNodeID)
+    #expect(designerTicketNodeID != designerCanonicalNodeID)
+
+    // Specialist completes the ticket from its isolated thread; reviewer (Chief) is woken on
+    // Chief's canonical DM without polluting Designer's canonical DM.
+    let agentContext = ToolContext(
+      actorID: "designer", scopes: [.canvasWrite, .agentRead], source: .agent,
+      sourceNodeID: designerTicketNodeID)
+    let completed = try await services.registry.call(
+      name: "ticket.complete",
+      input: try JSONValue.encode(
+        TicketCompleteInput(ticket: ticket.label, result: "Hero layout ready.")),
+      context: agentContext
+    ).decode(TicketOutput.self)
+    #expect(completed.tickets.first?.status == "review")
+    #expect(harness.deliveries.last?.nodeID == chiefCanonicalNodeID)
+    #expect(!harness.deliveries.contains { $0.nodeID == designerCanonicalNodeID })
+
+    // Approving the ticket marks it done and stops the isolated execution process so idle
+    // child processes don't leak, while keeping the hidden node inspectable from Tickets.
+    try await services.reviewTicket(id: ticket.id, approve: true, by: .bot(chief.id))
+    let done = try #require(services.tickets.ticket(id: ticket.id))
+    #expect(done.status == .done)
+    let state = try? await services.supervisor.snapshot(agentID: designerTicketNodeID).state
+    #expect(state == .stopped || state == nil)
+    #expect(services.office.boundSessionIDs.contains(designerTicketNodeID))
+    #expect(services.ticketExecutionSession(ticketID: ticket.id) == designerTicketNodeID)
+  }
+
+  @Test("Phase 2 x Phase 3: bot.interrupt, ticket.cancel, and resource-lock queue use isolated ticket threads")
+  func phase2x3IsolatedThreadInterruptCancelAndResourceQueue() async throws {
+    let harness = try await IsolatedThreadHarness()
+    defer { harness.stop() }
+    let services = harness.services
+
+    var interruptedNodes: [UUID] = []
+    services.botInterruptOverride = { nodeID in
+      interruptedNodes.append(nodeID)
+    }
+
+    let chief = try services.saveAgentProfile(
+      AgentProfile(name: "Chief", instructions: "Manage the team.", provider: .claudeCode))
+    try services.setCEO(profileID: chief.id)
+    let specialist = try services.saveAgentProfile(
+      AgentProfile(name: "Researcher", instructions: "Browse and analyze.", provider: .claudeCode))
+    let canonicalNodeID = try await harness.openCanonicalDM(for: specialist)
+
+    // T-1 acquires "browser" in its own isolated execution thread; T-2 queues on "browser".
+    let t1 = try await services.createTicket(
+      title: "Browser job 1", task: "Inspect page 1",
+      assignee: specialist.id, creator: .bot(chief.id), resources: ["browser"])
+    let t2 = try await services.createTicket(
+      title: "Browser job 2", task: "Inspect page 2",
+      assignee: specialist.id, creator: .bot(chief.id), resources: ["browser"])
+
+    let t1ExecNodeID = try #require(t1.activeExecutionNodeID)
+    #expect(t1ExecNodeID != canonicalNodeID)
+    #expect(t2.status == .todo)
+    #expect(t2.isWaitingOnResources)
+    #expect(t2.activeExecutionNodeID == nil)
+
+    // 1. bot.interrupt by CEO must target T-1's isolated execution node, NOT canonical DM.
+    let interrupted = try await services.interruptDelegatedBot(
+      specialist.name, reason: "Check status", by: .bot(chief.id))
+    #expect(interrupted.interrupted)
+    #expect(interruptedNodes == [t1ExecNodeID])
+    #expect(!interruptedNodes.contains(canonicalNodeID))
+
+    // 2. cancelTicket must interrupt + deactivate T-1's isolated node AND release "browser"
+    // so T-2 automatically dispatches into its own fresh isolated execution thread.
+    interruptedNodes.removeAll()
+    let cancelled = try await services.cancelTicket(
+      id: t1.id, reason: "Superseded", by: .bot(chief.id))
+    #expect(cancelled.status == .cancelled)
+    #expect(interruptedNodes == [t1ExecNodeID])
+    let t1State = try? await services.supervisor.snapshot(agentID: t1ExecNodeID).state
+    #expect(t1State == .stopped || t1State == nil)
+
+    // 3. Queued T-2 was auto-dispatched into a distinct isolated per-ticket execution thread.
+    let t2After = try #require(services.tickets.ticket(id: t2.id))
+    #expect(t2After.status == .doing)
+    #expect(!t2After.isWaitingOnResources)
+    let t2ExecNodeID = try #require(t2After.activeExecutionNodeID)
+    #expect(t2ExecNodeID != canonicalNodeID)
+    #expect(t2ExecNodeID != t1ExecNodeID)
+    #expect(services.office.boundSessionIDs.contains(t2ExecNodeID))
   }
 }

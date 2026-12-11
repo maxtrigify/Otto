@@ -168,10 +168,125 @@ public enum StandardsChecker {
         }
         guard !paths.contains(path) else { continue }
         paths.append(path)
-        if paths.count == 6 { return paths }
+        if paths.count == 12 { return paths }
       }
     }
     return paths
+  }
+
+  /// Bounded structured evidence gathered by Otto before asking the checker model.
+  public struct StructuredEvidence: Sendable, Equatable {
+    public var result: String
+    public var notes: [String]
+    public var verifiedArtifacts: [String]
+    public var gitSummary: String?
+
+    public init(
+      result: String,
+      notes: [String] = [],
+      verifiedArtifacts: [String] = [],
+      gitSummary: String? = nil
+    ) {
+      self.result = result
+      self.notes = notes
+      self.verifiedArtifacts = verifiedArtifacts
+      self.gitSummary = gitSummary
+    }
+  }
+
+  /// Gathers bounded structured evidence for a ticket: full result (up to 16,000 chars),
+  /// ticket notes/events, verified local artifacts (exists, size, mtime, metadata), and a
+  /// bounded git status/diff summary when the workspace is a git repository.
+  static func gatherEvidence(for ticket: Ticket, workspacePath: String) async -> StructuredEvidence
+  {
+    let result = String((ticket.result ?? "").prefix(TicketStore.maximumResultCharacters))
+    let notes = ticketNotes(from: ticket)
+    let pathSource = ([result] + notes).joined(separator: "\n")
+    let artifacts = await facts(forResult: pathSource, workspacePath: workspacePath)
+    let git = await gitSummary(workspacePath: workspacePath)
+    return StructuredEvidence(
+      result: result,
+      notes: notes,
+      verifiedArtifacts: artifacts,
+      gitSummary: git
+    )
+  }
+
+  /// Extracts bounded ticket notes and relevant lifecycle events so the checker sees context
+  /// recorded on the ticket itself without seeing raw bot chat transcripts.
+  static func ticketNotes(from ticket: Ticket) -> [String] {
+    let trimmedResult = ticket.result?.trimmingCharacters(in: .whitespacesAndNewlines)
+    let relevant = ticket.events.filter { event in
+      switch event.kind {
+      case .note, .sentBack, .answered, .blocked:
+        return !event.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      case .handedBack:
+        let clean = event.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !clean.isEmpty && clean != trimmedResult
+      default:
+        return false
+      }
+    }
+    return relevant.suffix(10).map { event in
+      "[\(event.kind.rawValue)] \(String(event.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500)))"
+    }
+  }
+
+  /// Bounded `git status --short` and `git diff --stat` summary when `workspacePath` is inside a
+  /// git repository, or `nil` if it is not a git repo.
+  static func gitSummary(workspacePath: String) async -> String? {
+    await Task.detached(priority: .utility) {
+      guard !workspacePath.isEmpty else { return nil }
+      guard
+        let inside = runGit(in: workspacePath, arguments: ["rev-parse", "--is-inside-work-tree"]),
+        inside.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+      else { return nil }
+
+      let statusRaw = runGit(in: workspacePath, arguments: ["status", "--short"]) ?? ""
+      let statusLines = statusRaw
+        .split(separator: "\n", omittingEmptySubsequences: true)
+        .map(String.init)
+      if statusLines.isEmpty {
+        return "Git working tree is clean (no modified or untracked files)."
+      }
+
+      var sections: [String] = []
+      let clippedStatus = statusLines.prefix(30).joined(separator: "\n")
+      let statusSuffix =
+        statusLines.count > 30 ? "\n[+\(statusLines.count - 30) more status lines]" : ""
+      sections.append("git status --short:\n\(clippedStatus)\(statusSuffix)")
+
+      let diffRaw = runGit(in: workspacePath, arguments: ["diff", "--stat"]) ?? ""
+      let diffLines = diffRaw
+        .split(separator: "\n", omittingEmptySubsequences: true)
+        .map(String.init)
+      if !diffLines.isEmpty {
+        let clippedDiff = diffLines.prefix(30).joined(separator: "\n")
+        let diffSuffix =
+          diffLines.count > 30 ? "\n[+\(diffLines.count - 30) more diff lines]" : ""
+        sections.append("git diff --stat:\n\(clippedDiff)\(diffSuffix)")
+      }
+
+      return String(sections.joined(separator: "\n\n").prefix(2_500))
+    }.value
+  }
+
+  private static func runGit(in directory: String, arguments: [String]) -> String? {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    process.arguments = ["-C", directory] + arguments
+    let stdout = Pipe()
+    process.standardOutput = stdout
+    process.standardError = Pipe()
+    do {
+      try process.run()
+      process.waitUntilExit()
+      guard process.terminationStatus == 0 else { return nil }
+      let data = stdout.fileHandleForReading.readDataToEndOfFile()
+      return String(data: data, encoding: .utf8)
+    } catch {
+      return nil
+    }
   }
 
   /// What Otto can measure about each file the work mentions. The checker trusts these over
@@ -189,24 +304,39 @@ public enum StandardsChecker {
     let name = url.lastPathComponent
     var isDirectory: ObjCBool = false
     guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
-      return "\(name): no file at \(path)"
+      return "\(name): missing (no file at \(path))"
+    }
+    let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+    let modified = (attrs?[.modificationDate] as? Date).map {
+      "modified \(ISO8601DateFormatter().string(from: $0))"
     }
     if isDirectory.boolValue {
       let count = (try? FileManager.default.contentsOfDirectory(atPath: path).count) ?? 0
-      return "\(name): a folder with \(count) items"
+      let meta = [modified].compactMap { $0 }.joined(separator: ", ")
+      return meta.isEmpty
+        ? "\(name): exists, a folder with \(count) items"
+        : "\(name): exists, a folder with \(count) items (\(meta))"
     }
-    let size = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int) ?? 0
+    let size = (attrs?[.size] as? Int) ?? 0
+    let metaParts = ["exists", "\(size) bytes", modified].compactMap { $0 }
+    let meta = metaParts.joined(separator: ", ")
     let ext = url.pathExtension.lowercased()
     if textExtensions.contains(ext) || ext.isEmpty,
       let data = FileManager.default.contents(atPath: path),
       let text = String(data: data.prefix(8_000), encoding: .utf8)
     {
       let clipped = data.count > 8_000 ? "\n[cut at 8,000 bytes]" : ""
-      return "\(name) (\(size) bytes), contents:\n<<<file>>>\n\(text)\(clipped)\n<<<end>>>"
+      return "\(name) (\(meta)), contents:\n<<<file>>>\n\(text)\(clipped)\n<<<end>>>"
     }
-    if mediaExtensions.contains(ext) { return await mediaFact(url: url, size: size) }
-    if imageExtensions.contains(ext) { return imageFact(url: url, size: size) }
-    return "\(name): \(size) bytes"
+    if mediaExtensions.contains(ext) {
+      let detail = await mediaFact(url: url, size: size)
+      return modified.map { "\(detail), \($0)" } ?? detail
+    }
+    if imageExtensions.contains(ext) {
+      let detail = imageFact(url: url, size: size)
+      return modified.map { "\(detail), \($0)" } ?? detail
+    }
+    return "\(name): \(meta)"
   }
 
   static func mediaFact(url: URL, size: Int) async -> String {
@@ -252,13 +382,21 @@ public enum StandardsChecker {
     fairly. You did not make this work and you can't see how it was made; judge only what is \
     in front of you.
     - Judge each standard on its own.
-    - pass: the work clearly meets it.
-    - fail: it clearly doesn't. Say exactly what is wrong, so it can be fixed.
-    - unsure: you can't tell from what you were given, for example the standard is about \
-    something you can't see or hear. Never guess a pass.
-    - Facts under MEASURED BY OTTO were measured by Otto itself. Trust them over anything the \
-    work claims about itself.
-    - evidence is one short sentence: a quote, a measurement or where in the work.
+    - Distinguish VERIFIABLE standards from HUMAN / VISUAL-ONLY standards:
+      * VERIFIABLE standards (text content, structure, counts, required sections, file \
+    existence/size/timestamps, image dimensions, media duration, git status/diff or whether a \
+    repo/folder was touched): enforce strictly using THE FINISHED WORK, TICKET NOTES & EVENTS, \
+    VERIFIED ARTIFACTS, and WORKSPACE GIT SUMMARY. Return "pass" if clearly met, or "fail" with \
+    exact details of what is wrong so the bot can fix it.
+      * HUMAN / VISUAL / EXTERNAL-TOOL-ONLY standards (subjective aesthetics, visual layout \
+    quality, colors/spacing inside an exported image or external design tool like Paper/Figma \
+    that you cannot visually inspect): return "unsure" with a short note that a human reviewer \
+    must check it visually. Never fail a ticket on visual or external-tool criteria you cannot \
+    directly observe, and never guess a pass.
+    - Facts under VERIFIED ARTIFACTS and WORKSPACE GIT SUMMARY were measured directly by Otto. \
+    Trust them over anything the work claims about itself.
+    - evidence is one short sentence: a quote, a measurement, a file/git fact, or why human \
+    review is needed.
     Reply with JSON only, no other text:
     {"verdicts":[{"index":1,"outcome":"pass","evidence":"..."}]}
     """
@@ -266,9 +404,28 @@ public enum StandardsChecker {
   static func checkPrompt(
     brief: String, result: String, facts: [String], standards: [String]
   ) -> String {
-    var lines = ["THE REQUEST", brief, "", "THE FINISHED WORK", "<<<work>>>", result, "<<<end>>>"]
-    if !facts.isEmpty {
-      lines += ["", "MEASURED BY OTTO"] + facts.map { "- \($0)" }
+    checkPrompt(
+      brief: brief,
+      evidence: StructuredEvidence(result: result, verifiedArtifacts: facts),
+      standards: standards)
+  }
+
+  static func checkPrompt(
+    brief: String, evidence: StructuredEvidence, standards: [String]
+  ) -> String {
+    var lines = [
+      "THE REQUEST", brief, "", "THE FINISHED WORK", "<<<work>>>", evidence.result, "<<<end>>>",
+    ]
+    if !evidence.notes.isEmpty {
+      lines += ["", "TICKET NOTES & EVENTS"] + evidence.notes.map { "- \($0)" }
+    }
+    if !evidence.verifiedArtifacts.isEmpty {
+      lines +=
+        ["", "VERIFIED ARTIFACTS (MEASURED BY OTTO)"]
+        + evidence.verifiedArtifacts.map { "- \($0)" }
+    }
+    if let gitSummary = evidence.gitSummary, !gitSummary.isEmpty {
+      lines += ["", "WORKSPACE GIT SUMMARY (MEASURED BY OTTO)", gitSummary]
     }
     lines += ["", "STANDARDS"]
     lines += standards.enumerated().map { "\($0.offset + 1). \($0.element)" }

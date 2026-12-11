@@ -1,6 +1,7 @@
 import AppKit
 import OttoModels
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct TeamComposerMention: Identifiable, Equatable {
   let id: String
@@ -15,6 +16,7 @@ struct TeamComposerView: View {
   @Environment(\.ottoPalette) private var palette
   let channel: BotChannel
   let memberProfiles: [AgentProfile]
+  let workspacePath: String
   let teamError: String?
   let teamNotice: String?
   let onSubmit: (_ text: String, _ prose: String, _ hasMentions: Bool) -> Void
@@ -23,6 +25,44 @@ struct TeamComposerView: View {
   @State private var mentions: [TeamComposerMention] = []
   @State private var mentionSelection = 0
   @State private var focusToken = 0
+  @State private var pendingImages: [ChatImageAttachment] = []
+  @State private var attachmentError: String?
+  @State private var isDropTargeted = false
+
+  private var imageStore: ChatImageAttachmentStore {
+    ChatImageAttachmentStore(
+      directory: (workspacePath as NSString).appendingPathComponent(".otto/chat-attachments")
+    )
+  }
+
+  private func pickImages() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = true
+    panel.allowedContentTypes = [.image]
+    panel.prompt = "Attach"
+    guard panel.runModal() == .OK else { return }
+    attachmentError = nil
+    for url in panel.urls { attachImageURL(url) }
+  }
+
+  private func attachImageURL(_ url: URL) {
+    do {
+      pendingImages.append(try imageStore.saveFile(url))
+    } catch {
+      attachmentError = error.localizedDescription
+    }
+  }
+
+  private func attachImagesFromPasteboard() {
+    attachmentError = nil
+    do {
+      pendingImages.append(contentsOf: try imageStore.paste(from: .general))
+    } catch {
+      attachmentError = error.localizedDescription
+    }
+  }
 
   private var choices: [TeamComposerMention] {
     guard let at = draft.lastIndex(of: "@") else { return [] }
@@ -81,7 +121,60 @@ struct TeamComposerView: View {
         .overlay(RoundedRectangle(cornerRadius: 11).stroke(palette.paper.opacity(0.1)))
         .shadow(color: palette.ink.opacity(0.3), radius: 16, y: 7)
       }
+      if !pendingImages.isEmpty {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            ForEach(pendingImages) { image in
+              HStack(spacing: 5) {
+                if let nsImage = NSImage(contentsOfFile: image.path) {
+                  Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 24, height: 24)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                } else {
+                  Image(systemName: "photo")
+                    .font(.system(size: 10))
+                    .foregroundStyle(palette.muted)
+                }
+                Text(image.name)
+                  .font(.ottoDisplay(10.5))
+                  .foregroundStyle(palette.paper)
+                  .lineLimit(1)
+                  .frame(maxWidth: 110, alignment: .leading)
+                Button {
+                  pendingImages.removeAll { $0.id == image.id }
+                } label: {
+                  Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(palette.muted)
+                }
+                .buttonStyle(.plain)
+              }
+              .padding(.horizontal, 7)
+              .padding(.vertical, 4)
+              .background(palette.raised, in: RoundedRectangle(cornerRadius: 8))
+              .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.paper.opacity(0.08)))
+            }
+          }
+        }
+      }
+      if let attachmentError {
+        Text(attachmentError)
+          .font(.ottoMono(7))
+          .foregroundStyle(palette.red)
+          .frame(maxWidth: .infinity, alignment: .leading)
+      }
       HStack(spacing: 7) {
+        Button(action: pickImages) {
+          Image(systemName: "paperclip")
+            .font(.system(size: 10.5, weight: .medium))
+            .frame(width: 22, height: 24)
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(palette.muted)
+        .help("Attach images (or paste / drag them here)")
+        .accessibilityLabel("Attach images")
         if !mentions.isEmpty {
           ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 5) {
@@ -113,6 +206,10 @@ struct TeamComposerView: View {
           onSubmit: { submit(forceSend: false) },
           onMoveSelection: { delta in
             moveMentionSelection(delta)
+          },
+          onPasteImage: {
+            attachImagesFromPasteboard()
+            return true
           }
         )
         .onChange(of: draft) { _, text in
@@ -134,12 +231,29 @@ struct TeamComposerView: View {
             .background(palette.signal, in: Circle())
         }
         .buttonStyle(.plain)
-        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && mentions.isEmpty)
+        .disabled(
+          draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && mentions.isEmpty && pendingImages.isEmpty)
       }
       .padding(.horizontal, 11)
       .padding(.vertical, 9)
       .background(palette.raised, in: RoundedRectangle(cornerRadius: 14))
-      .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.paper.opacity(0.1)))
+      .overlay(
+        RoundedRectangle(cornerRadius: 14)
+          .stroke(
+            isDropTargeted ? palette.signal.opacity(0.75) : palette.paper.opacity(0.1),
+            lineWidth: isDropTargeted ? 1.5 : 1)
+      )
+      .dropDestination(for: URL.self) { urls, _ in
+        let exts: Set<String> = ["png", "jpg", "jpeg", "gif", "tiff", "webp", "heic"]
+        let images = urls.filter { $0.isFileURL && exts.contains($0.pathExtension.lowercased()) }
+        guard !images.isEmpty else { return false }
+        attachmentError = nil
+        for url in images { attachImageURL(url) }
+        return true
+      } isTargeted: { targeted in
+        if isDropTargeted != targeted { isDropTargeted = targeted }
+      }
       if let teamError {
         Text(teamError)
           .font(.ottoMono(7))
@@ -196,11 +310,22 @@ struct TeamComposerView: View {
     }
     let prose = draft.trimmingCharacters(in: .whitespacesAndNewlines)
     let prefix = mentions.map { "@\($0.handle)" }.joined(separator: " ")
-    let text = [prefix, prose].filter { !$0.isEmpty }.joined(separator: " ")
-    guard !text.isEmpty else { return }
+    let rawBase = [prefix, prose].filter { !$0.isEmpty }.joined(separator: " ")
+    guard !rawBase.isEmpty || !pendingImages.isEmpty else { return }
+    let text: String
+    if pendingImages.isEmpty {
+      text = rawBase
+    } else {
+      let base = rawBase.isEmpty
+        ? "Please look at the attached image\(pendingImages.count == 1 ? "" : "s")."
+        : rawBase
+      text = AgentConversationBody.promptText(base, referencing: pendingImages.map(\.path))
+    }
     let hasMentions = !mentions.isEmpty
     draft = ""
     mentions = []
+    pendingImages.removeAll()
+    attachmentError = nil
     onSubmit(text, prose, hasMentions)
   }
 }

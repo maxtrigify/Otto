@@ -1,5 +1,6 @@
 import Foundation
 import OttoModels
+import OttoRuntime
 import OttoTools
 
 // MARK: - bot.create
@@ -11,7 +12,28 @@ public struct BotCreateInput: Codable, Sendable {
   public var provider: String?
   public var model: String?
   public var effort: String?
+  public var permissionMode: String?
   public var sectionName: String?
+
+  public init(
+    name: String,
+    responsibility: String,
+    instructions: String? = nil,
+    provider: String? = nil,
+    model: String? = nil,
+    effort: String? = nil,
+    permissionMode: String? = nil,
+    sectionName: String? = nil
+  ) {
+    self.name = name
+    self.responsibility = responsibility
+    self.instructions = instructions
+    self.provider = provider
+    self.model = model
+    self.effort = effort
+    self.permissionMode = permissionMode
+    self.sectionName = sectionName
+  }
 }
 
 public struct BotCreateOutput: Codable, Sendable, Equatable {
@@ -20,6 +42,7 @@ public struct BotCreateOutput: Codable, Sendable, Equatable {
   public var handle: String
   public var provider: String
   public var model: String?
+  public var permissionMode: String
   public var sectionName: String?
 }
 
@@ -27,7 +50,7 @@ public struct BotCreateTool: OttoTool {
   public static let definition = ToolDefinition(
     name: "bot.create",
     description:
-      "Creates a new persistent teammate bot with a name, responsibility/role, optional provider (e.g. Claude Code, Codex, Antigravity, Hermes, Cursor, Grok), model, reasoning effort, custom instructions, and optional sidebar folder/category.",
+      "Creates a new persistent teammate bot with a name, responsibility/role, optional provider (e.g. Claude Code, Codex, Antigravity, Hermes, Cursor, Grok), model, reasoning effort, permissionMode (readOnly, workspaceWrite, or unrestricted), custom instructions, and optional sidebar folder/category.",
     inputSchema: .objectSchema(
       properties: [
         "name": .stringSchema(description: "Display name for the bot (e.g. 'Forge', 'Scout')."),
@@ -38,6 +61,8 @@ public struct BotCreateTool: OttoTool {
           description: "Optional harness provider name (e.g. 'Claude Code', 'Codex', 'Antigravity', 'Hermes')."),
         "model": .stringSchema(description: "Optional model identifier for the chosen provider."),
         "effort": .stringSchema(description: "Optional reasoning effort level (e.g. 'low', 'medium', 'high')."),
+        "permissionMode": .stringSchema(
+          description: "Optional permission mode: readOnly, workspaceWrite (default), or unrestricted."),
         "sectionName": .stringSchema(
           description: "Optional sidebar category/folder name to file this bot into (created if missing)."),
       ],
@@ -294,8 +319,29 @@ extension ApplicationServices {
     throw BotStoreError.profileNotFound
   }
 
+  func resolvePermissionMode(_ raw: String?) throws -> String? {
+    guard let raw else { return nil }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let exact = AgentPermissionMode(rawValue: trimmed) { return exact.rawValue }
+    let normalized = trimmed.lowercased()
+      .replacingOccurrences(of: "_", with: "")
+      .replacingOccurrences(of: "-", with: "")
+      .replacingOccurrences(of: " ", with: "")
+    switch normalized {
+    case "readonly": return AgentPermissionMode.readOnly.rawValue
+    case "workspacewrite": return AgentPermissionMode.workspaceWrite.rawValue
+    case "unrestricted": return AgentPermissionMode.unrestricted.rawValue
+    default:
+      throw ToolRegistryError.invalidInput(
+        "Invalid permissionMode '\(trimmed)'. Use readOnly, workspaceWrite, or unrestricted.")
+    }
+  }
+
   func controlCreateBot(_ input: BotCreateInput) throws -> BotCreateOutput {
     let provider = resolveProviderName(input.provider) ?? .codex
+    let permissionMode =
+      try resolvePermissionMode(input.permissionMode) ?? AgentPermissionMode.workspaceWrite.rawValue
     let created = try createBot(
       BotCreationRequest(
         name: input.name,
@@ -304,7 +350,8 @@ extension ApplicationServices {
         instructions: input.instructions,
         provider: provider,
         model: input.model?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
-        effort: input.effort?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        effort: input.effort?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+        permissionMode: permissionMode
       )
     )
     var assignedSection: String?
@@ -321,6 +368,7 @@ extension ApplicationServices {
       handle: created.handle,
       provider: created.provider.rawValue,
       model: created.model,
+      permissionMode: created.permissionMode,
       sectionName: assignedSection
     )
   }

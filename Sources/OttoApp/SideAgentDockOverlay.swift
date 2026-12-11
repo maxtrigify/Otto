@@ -5,6 +5,7 @@ import OttoModels
 import OttoRuntime
 import OttoServices
 import SwiftUI
+import UniformTypeIdentifiers
 
 enum SideDockEdge: String {
   case right
@@ -78,6 +79,7 @@ final class SideAgentDockState: ObservableObject {
   @Published var inlineQuestion: SideDockInlineQuestion?
   @Published var inlineAnswerDraft = ""
   @Published var composerDraft = ""
+  @Published var workspacePath: String? = nil
 
   var openSeat: SideDockSeat? {
     guard let openSeatID else { return nil }
@@ -171,6 +173,7 @@ final class SideAgentDockController: NSObject {
   func start(services: ApplicationServices, store: CanvasStore) {
     self.services = services
     self.store = store
+    state.workspacePath = services.defaultWorkspacePath
     guard SideAgentDockPreferences.isEnabled else {
       teardown()
       return
@@ -867,6 +870,7 @@ struct SideAgentDockRootView: View {
         inlineQuestion: state.inlineQuestion,
         inlineAnswerDraft: $state.inlineAnswerDraft,
         composerDraft: $state.composerDraft,
+        workspacePath: state.workspacePath,
         onOpenInMain: onOpenInMain,
         onRemoveFromDock: { onUnpinSeat(seat.id) },
         onClose: onCloseChat,
@@ -1269,12 +1273,65 @@ struct SideDockMiniChatView: View {
   let inlineQuestion: SideDockInlineQuestion?
   @Binding var inlineAnswerDraft: String
   @Binding var composerDraft: String
+  var workspacePath: String? = nil
   var onOpenInMain: () -> Void = {}
   var onRemoveFromDock: () -> Void = {}
   var onClose: () -> Void = {}
   var onAnswerInline: (String) -> Void = { _ in }
   var onSkipInline: () -> Void = {}
   var onSend: (String) -> Void = { _ in }
+
+  @State private var pendingImages: [ChatImageAttachment] = []
+  @State private var attachmentError: String?
+  @State private var isDropTargeted = false
+
+  private var canSend: Bool {
+    !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !pendingImages.isEmpty
+  }
+
+  private var imageStore: ChatImageAttachmentStore {
+    let root = workspacePath ?? FileManager.default.currentDirectoryPath
+    return ChatImageAttachmentStore(
+      directory: (root as NSString).appendingPathComponent(".otto/chat-attachments")
+    )
+  }
+
+  private func pickImages() {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = true
+    panel.allowedContentTypes = [.image]
+    panel.prompt = "Attach"
+    guard panel.runModal() == .OK else { return }
+    attachmentError = nil
+    for url in panel.urls { attachImageURL(url) }
+  }
+
+  private func attachImageURL(_ url: URL) {
+    do {
+      pendingImages.append(try imageStore.saveFile(url))
+    } catch {
+      attachmentError = error.localizedDescription
+    }
+  }
+
+  private func sendWithAttachments() {
+    let trimmed = composerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty || !pendingImages.isEmpty else { return }
+    let payload: String
+    if pendingImages.isEmpty {
+      payload = composerDraft
+    } else {
+      let base = trimmed.isEmpty
+        ? "Please look at the attached image\(pendingImages.count == 1 ? "" : "s")."
+        : composerDraft
+      payload = AgentConversationBody.promptText(base, referencing: pendingImages.map(\.path))
+    }
+    pendingImages.removeAll()
+    attachmentError = nil
+    onSend(payload)
+  }
 
   var body: some View {
     VStack(spacing: 0) {
@@ -1388,8 +1445,65 @@ struct SideDockMiniChatView: View {
 
       Spacer(minLength: 0)
 
+      if !pendingImages.isEmpty {
+        ScrollView(.horizontal, showsIndicators: false) {
+          HStack(spacing: 6) {
+            ForEach(pendingImages) { image in
+              HStack(spacing: 5) {
+                if let nsImage = NSImage(contentsOfFile: image.path) {
+                  Image(nsImage: nsImage)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 22, height: 22)
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                } else {
+                  Image(systemName: "photo")
+                    .font(.system(size: 10))
+                    .foregroundStyle(Color.white.opacity(0.7))
+                }
+                Text(image.name)
+                  .font(.ottoDisplay(10.5))
+                  .foregroundStyle(.white.opacity(0.85))
+                  .lineLimit(1)
+                  .frame(maxWidth: 90, alignment: .leading)
+                Button {
+                  pendingImages.removeAll { $0.id == image.id }
+                } label: {
+                  Image(systemName: "xmark")
+                    .font(.system(size: 8.5, weight: .bold))
+                    .foregroundStyle(Color.white.opacity(0.6))
+                }
+                .buttonStyle(.plain)
+              }
+              .padding(.horizontal, 7)
+              .padding(.vertical, 4)
+              .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+            }
+          }
+          .padding(.horizontal, 14)
+        }
+        .padding(.bottom, 6)
+      }
+
+      if let attachmentError {
+        Text(attachmentError)
+          .font(.ottoDisplay(10.5))
+          .foregroundStyle(Color.red.opacity(0.85))
+          .padding(.horizontal, 16)
+          .padding(.bottom, 4)
+      }
+
       // Composer pill
       HStack(spacing: 8) {
+        Button(action: pickImages) {
+          Image(systemName: "paperclip")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Color.white.opacity(0.65))
+            .frame(width: 22, height: 26)
+        }
+        .buttonStyle(.plain)
+        .help("Attach images")
+
         TextField(
           "",
           text: $composerDraft,
@@ -1399,9 +1513,7 @@ struct SideDockMiniChatView: View {
         .font(.ottoDisplay(13))
         .foregroundStyle(.white)
         .onSubmit {
-          if !composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            onSend(composerDraft)
-          }
+          sendWithAttachments()
         }
 
         Button {} label: {
@@ -1414,22 +1526,21 @@ struct SideDockMiniChatView: View {
         .buttonStyle(.plain)
 
         Button {
-          onSend(composerDraft)
+          sendWithAttachments()
         } label: {
           Image(systemName: "arrow.up")
             .font(.system(size: 11.5, weight: .bold))
             .foregroundStyle(Color.black.opacity(0.85))
             .frame(width: 26, height: 26)
             .background(
-              composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                ? Color.white.opacity(0.32) : Color.white.opacity(0.95),
+              canSend ? Color.white.opacity(0.95) : Color.white.opacity(0.32),
               in: Circle()
             )
         }
         .buttonStyle(.plain)
-        .disabled(composerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .disabled(!canSend)
       }
-      .padding(.leading, 14)
+      .padding(.leading, 12)
       .padding(.trailing, 7)
       .frame(height: 40)
       .background(Color.white.opacity(0.045), in: Capsule())
@@ -1441,8 +1552,21 @@ struct SideDockMiniChatView: View {
     .background(Color.black, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 24, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.1), lineWidth: 1)
+        .strokeBorder(
+          isDropTargeted ? Color.white.opacity(0.45) : Color.white.opacity(0.1),
+          lineWidth: isDropTargeted ? 1.5 : 1
+        )
     )
+    .dropDestination(for: URL.self) { urls, _ in
+      let exts: Set<String> = ["png", "jpg", "jpeg", "gif", "tiff", "webp", "heic"]
+      let images = urls.filter { $0.isFileURL && exts.contains($0.pathExtension.lowercased()) }
+      guard !images.isEmpty else { return false }
+      attachmentError = nil
+      for url in images { attachImageURL(url) }
+      return true
+    } isTargeted: { targeted in
+      if isDropTargeted != targeted { isDropTargeted = targeted }
+    }
     .shadow(color: .black.opacity(0.55), radius: 28, y: 12)
     .preferredColorScheme(.dark)
   }

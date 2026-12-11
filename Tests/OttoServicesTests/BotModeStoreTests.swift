@@ -1792,6 +1792,69 @@ struct BotModeStoreTests {
     #expect(services.botChannels.canonicalChannel(for: wang.id)?.id == output.channelID)
   }
 
+  @Test("bot.message auto-opens sleeping receiver channels and formats expectsReply guidance")
+  func botMessageAutoOpensSleepingReceiverAndFormatsReplyContract() async throws {
+    let root = temporaryWorkspace()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let services = ApplicationServices(
+      store: CanvasStore(),
+      providerAccounts: ProviderAccountStore(
+        rootDirectory: root.appending(path: "accounts"),
+        userHome: root.appending(path: "home"),
+        secrets: InMemorySecretStore()
+      ),
+      workspacePath: root.path
+    )
+    await services.start()
+    defer { services.stop() }
+    let chief = try services.saveAgentProfile(
+      AgentProfile(name: "Chief", instructions: "Manage.", provider: .codex))
+    let designer = try services.saveAgentProfile(
+      AgentProfile(name: "Designer", instructions: "Design.", provider: .claudeCode))
+
+    // Verify expectsReply envelope formatting.
+    let replyEnvelope = BotMessaging.attributedEnvelope(
+      sender: chief, body: "Export hero PNG", expectsReply: true)
+    #expect(replyEnvelope.contains("Status: done | partial | blocked"))
+    #expect(replyEnvelope.contains("Result:"))
+    #expect(replyEnvelope.contains("Evidence:"))
+    let fyiEnvelope = BotMessaging.attributedEnvelope(
+      sender: chief, body: "FYI: build is green", expectsReply: false)
+    #expect(fyiEnvelope.contains("No reply is expected"))
+
+    // Receiver has no open node yet; auto-open hook simulates opening its canonical channel.
+    var openedCount = 0
+    services.botMessageOpenChannelOverride = { profile in
+      openedCount += 1
+      let nodeID = UUID()
+      try await spawnTeamMock(
+        services: services,
+        nodeID: nodeID,
+        workingDirectory: root.path,
+        reply: "Status: done\nResult: Exported\nEvidence: /tmp/hero.png"
+      )
+      try await waitForAgentsToBecomeIdle(services: services, nodeIDs: [nodeID])
+      _ = try services.botChannels.bindNode(profileID: profile.id, nodeID: nodeID)
+      return nodeID
+    }
+    let context = ToolContext(
+      actorID: "otto-app", scopes: [.agentControl], source: .userInterface)
+    let output = try await services.deliverBotMessage(
+      BotMessageInput(
+        to: designer.name,
+        body: "Export hero PNG",
+        expectsReply: true,
+        senderProfileID: chief.id
+      ),
+      context: context
+    )
+    #expect(openedCount == 1)
+    #expect(output.delivered == true)
+    #expect(output.state == .delivered)
+    let stored = try #require(output.deliveryID.flatMap(services.botMessageDeliveries.delivery))
+    #expect(stored.expectsReply == true)
+  }
+
   private func temporaryWorkspace() -> URL {
     let root = FileManager.default.temporaryDirectory.appending(
       path: "otto-bots-\(UUID().uuidString)", directoryHint: .isDirectory)
