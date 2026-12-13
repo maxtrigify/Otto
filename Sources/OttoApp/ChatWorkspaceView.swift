@@ -92,6 +92,8 @@ struct ChatWorkspaceView: View {
   @State private var newSessionProjectID: UUID?
   @State private var initializedSessionProject = false
   @State private var projectContextError: String?
+  /// Installed providers a project can fall back to at a usage limit, loaded with that control.
+  @State private var usageLimitFallbackProviders: [AgentProvider] = []
 
   private var selectedProfileID: UUID? {
     get { navigation.selectedProfileID }
@@ -1899,7 +1901,7 @@ struct ChatWorkspaceView: View {
   }
 
   /// What a project does when an agent's account hits its usage limit. Switching needs an
-  /// explicit fallback account so project work never moves accounts by surprise.
+  /// explicit fallback account or tool so project work never moves by surprise.
   @ViewBuilder private func usageLimitPolicyControls(projectID: UUID) -> some View {
     let project = services.conversationProjects.projects.first { $0.id == projectID }
     let policy = project?.usageLimitPolicy ?? .ask
@@ -1922,9 +1924,44 @@ struct ChatWorkspaceView: View {
     ) {
       Text("Ask me").tag(ProviderUsageLimitPolicy.ask)
       Text("Wait for reset").tag(ProviderUsageLimitPolicy.waitForReset)
-      Text("Switch account").tag(ProviderUsageLimitPolicy.switchAccount)
+      if !services.providerAccounts.accounts.isEmpty || policy == .switchAccount {
+        Text("Switch account").tag(ProviderUsageLimitPolicy.switchAccount)
+      }
+      Text("Switch tool").tag(ProviderUsageLimitPolicy.switchProvider)
     }
-    if policy != .waitForReset {
+    if policy == .switchProvider {
+      let fallbackProvider = project?.usageLimitFallbackProvider
+      Picker(
+        "Continue in",
+        selection: Binding<AgentProvider?>(
+          get: { fallbackProvider },
+          set: { next in
+            do {
+              try services.conversationProjects.setUsageLimitFallbackProvider(
+                projectID: projectID, provider: next)
+            } catch {
+              projectContextError = error.localizedDescription
+            }
+          })
+      ) {
+        Text("None").tag(AgentProvider?.none)
+        ForEach(
+          SessionLaunchProviderCatalog.providers.filter {
+            usageLimitFallbackProviders.contains($0) || $0 == fallbackProvider
+          }, id: \.self
+        ) { provider in
+          Text(SessionLaunchProviderCatalog.title(for: provider)).tag(Optional(provider))
+        }
+      }
+      .task {
+        usageLimitFallbackProviders =
+          ((try? await services.providerAvailability()) ?? []).filter(\.installed).map(\.provider)
+      }
+      Text(
+        "Sessions carry on in this tool with a recap of the conversation. Bots keep their own tool."
+      )
+      .font(.caption).foregroundStyle(.secondary)
+    } else if policy != .waitForReset, !services.providerAccounts.accounts.isEmpty {
       Picker(
         policy == .switchAccount ? "Switch to" : "Suggest first",
         selection: Binding<UUID?>(get: { fallback }, set: { save(policy, $0) })
@@ -1999,6 +2036,10 @@ struct ChatWorkspaceView: View {
             }
             Text("Agents in \(context.name) run on this account unless one is chosen per agent.")
               .font(.caption).foregroundStyle(.secondary)
+          }
+          // Waiting for a reset or switching tools needs no provider accounts, so the policy
+          // shows for every project; account choices appear once accounts exist.
+          if let projectID = context.projectID {
             usageLimitPolicyControls(projectID: projectID)
           }
           Button {
